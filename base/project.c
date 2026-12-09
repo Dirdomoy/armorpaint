@@ -197,6 +197,7 @@ project_t *main() {
 		add_shader(project, "shaders/raytrace/raytrace_bake_light.shader", "raytrace_bake_light", low);
 		add_shader(project, "shaders/raytrace/raytrace_bake_bent.shader", "raytrace_bake_bent", low);
 		add_shader(project, "shaders/raytrace/raytrace_bake_thick.shader", "raytrace_bake_thick", low);
+		add_shader(project, "shaders/raytrace/raytrace_bake_proj.shader", "raytrace_bake_proj", low);
 	}
 
 	if (flags->export_version_info) {

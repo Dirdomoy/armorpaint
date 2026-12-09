@@ -201,6 +201,7 @@ void project_new(bool reset_layers) {
 	}
 	any_array_push(g_project->_->materials, slot_material_create(m, NULL));
 	tab_meshes_reset_overrides();
+	bake_groups_clear();
 
 	g_context->picker_material_mask        = false;
 	g_context->picker_color_mask           = false;

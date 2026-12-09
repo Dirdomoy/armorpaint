@@ -337,6 +337,7 @@ void ui_dock_reset() {
 	dock_node_t *sidebar0 = dock_leaf_create();
 	dock_default_leaf(sidebar0, TAB_LAYERS);
 	dock_default_leaf(sidebar0, TAB_MESHES);
+	dock_default_leaf(sidebar0, TAB_BAKE);
 	dock_default_leaf(sidebar0, TAB_SCRIPTS);
 	dock_default_leaf(sidebar0, TAB_DEBUG);
 	dock_node_t *sidebar1 = dock_leaf_create();
@@ -487,12 +488,23 @@ void ui_dock_load() {
 
 	// Tabs added after the config was saved
 	dock_node_t *leaves[DOCK_MAX_LEAVES];
-	dock_collect_leaves(ui_dock_root, leaves, 0);
+	i32          leaf_count = dock_collect_leaves(ui_dock_root, leaves, 0);
 	for (i32 i = 0; i < TAB_COUNT; ++i) {
 		tab_draw_t *tab = ui_base_get_tab(i);
 		if (tab != NULL && !docked[i]) {
-			tab->closed = tab->closed_default;
-			dock_leaf_add(leaves[0], i, -1);
+			tab->closed         = tab->closed_default;
+			dock_node_t *target = leaves[0];
+			for (i32 l = 0; l < leaf_count; ++l) {
+				for (i32 t = 0; t < leaves[l]->tab_count; ++t) {
+					tab_draw_t *other = ui_base_get_tab(leaves[l]->tabs[t]);
+					if (other != NULL && other->area == tab->area) {
+						target = leaves[l];
+						l      = leaf_count;
+						break;
+					}
+				}
+			}
+			dock_leaf_add(target, i, -1);
 		}
 	}
 	ui_dock_layout();

@@ -1396,6 +1396,7 @@ void                   ui_box_show_custom(void (*commands)(void), i32 mw, i32 mh
 void                   ui_box_hide_internal();
 void                   ui_box_hide();
 void                   tab_meshes_draw(i32 *htab);
+void                   tab_bake_draw(i32 *htab);
 void                   tab_meshes_draw_context_menu_delete(mesh_object_t *o);
 void                   tab_meshes_reset_preview_map();
 void                   tab_meshes_accept_mesh_drop(mesh_object_t *mesh);
