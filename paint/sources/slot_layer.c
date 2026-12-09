@@ -501,6 +501,10 @@ void slot_layer_resize_and_set_bits(slot_layer_t *raw) {
 		if (_texpaint_pack != NULL) {
 			gpu_delete_texture(_texpaint_pack);
 		}
+		if (res_x >= 2048 || res_y >= 2048) {
+			gpu_execute_and_wait();
+			gpu_cleanup();
+		}
 
 		render_target_t *rt = any_map_get(rts, string("texpaint%s", raw->ext));
 		rt->_image          = raw->texpaint;
@@ -526,6 +530,10 @@ void slot_layer_resize_and_set_bits(slot_layer_t *raw) {
 		draw_end();
 
 		gpu_delete_texture(_texpaint);
+		if (res_x >= 2048 || res_y >= 2048) {
+			gpu_execute_and_wait();
+			gpu_cleanup();
+		}
 
 		render_target_t *rt = any_map_get(rts, string("texpaint%s", raw->ext));
 		rt->_image          = raw->texpaint;
