@@ -330,8 +330,26 @@ typedef enum {
 	TAB_VIEW3D    = 14,
 	TAB_VIEW2D    = 15,
 	TAB_NODES     = 16,
-	TAB_COUNT     = 17,
+	TAB_BAKE      = 17,
+	TAB_COUNT     = 18,
 } tab_id_t;
+
+typedef enum {
+	BAKE_PAINT_NORMAL = 0,
+	BAKE_PAINT_SKEW   = 1,
+	BAKE_PAINT_OFFSET = 2,
+} bake_paint_mode_t;
+
+typedef enum {
+	BAKE_MAP_NORMAL      = 1 << 0,
+	BAKE_MAP_AO          = 1 << 1,
+	BAKE_MAP_CURVATURE   = 1 << 2,
+	BAKE_MAP_HEIGHT      = 1 << 3,
+	BAKE_MAP_THICKNESS   = 1 << 4,
+	BAKE_MAP_BENT_NORMAL = 1 << 5,
+	BAKE_MAP_OBJECTID    = 1 << 6,
+	BAKE_MAP_MATERIALID  = 1 << 7,
+} bake_map_flag_t;
 
 typedef enum {
 	DOCK_ZONE_CENTER = 0,
