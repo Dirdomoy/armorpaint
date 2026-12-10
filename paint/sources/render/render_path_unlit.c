@@ -11,6 +11,7 @@ void render_path_unlit_draw() {
 
 	render_path_set_target("buf", NULL, "main", GPU_CLEAR_NONE, 0, 0.0);
 	render_grid();
+	bake_groups_draw_3d_previews();
 	render_path_set_target("buf", NULL, NULL, GPU_CLEAR_NONE, 0, 0.0);
 	render_compass();
 	render_envsphere();

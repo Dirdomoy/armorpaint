@@ -274,6 +274,7 @@ static void base_draw_console_lines() {
 
 void base_update(void *_) {
 	render_path_base_init_paint_depth();
+	bake_groups_update();
 
 	if (mouse_movement_x != 0 || mouse_movement_y != 0) {
 		iron_mouse_set_cursor(IRON_CURSOR_ARROW);

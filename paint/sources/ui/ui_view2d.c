@@ -577,51 +577,57 @@ void ui_view2d_update(void *_) {
 			}
 		}
 		else if (ui_view2d_type == VIEW_2D_TYPE_LAYER || ui_view2d_type == VIEW_2D_TYPE_UVMAP) {
-			slot_layer_t *layer = l;
-
-			if (g_config->brush_live && render_path_paint_live_layer_drawn > 0) {
-				layer = render_path_paint_live_layer;
-			}
-			if (g_context->tool == TOOL_TYPE_MATERIAL) {
-				layer = render_path_paint_live_layer;
-			}
-
-			if (ui_view2d_layer_mode == VIEW_2D_LAYER_MODE_VISIBLE) {
-				gpu_texture_t *current = _draw_current;
-				bool           in_use  = gpu_in_use;
-				if (in_use)
-					draw_end();
-				layer = layers_flatten(false, NULL);
-				if (in_use)
-					draw_begin(current, false, 0);
-			}
-			else if (slot_layer_is_group(layer)) {
-				gpu_texture_t *current = _draw_current;
-				bool           in_use  = gpu_in_use;
-				if (in_use)
-					draw_end();
-				layer = layers_flatten(false, slot_layer_get_children(layer));
-				if (in_use)
-					draw_begin(current, false, 0);
+			if (bake_paint_mode != BAKE_PAINT_NORMAL) {
+				tex     = bake_groups_get_active_control_map();
+				channel = 1;
 			}
 			else {
-				draw_set_color(color_from_floats(layer->mask_opacity, layer->mask_opacity, layer->mask_opacity, 1.0));
+				slot_layer_t *layer = l;
+
+				if (g_config->brush_live && render_path_paint_live_layer_drawn > 0) {
+					layer = render_path_paint_live_layer;
+				}
+				if (g_context->tool == TOOL_TYPE_MATERIAL) {
+					layer = render_path_paint_live_layer;
+				}
+
+				if (ui_view2d_layer_mode == VIEW_2D_LAYER_MODE_VISIBLE) {
+					gpu_texture_t *current = _draw_current;
+					bool           in_use  = gpu_in_use;
+					if (in_use)
+						draw_end();
+					layer = layers_flatten(false, NULL);
+					if (in_use)
+						draw_begin(current, false, 0);
+				}
+				else if (slot_layer_is_group(layer)) {
+					gpu_texture_t *current = _draw_current;
+					bool           in_use  = gpu_in_use;
+					if (in_use)
+						draw_end();
+					layer = layers_flatten(false, slot_layer_get_children(layer));
+					if (in_use)
+						draw_begin(current, false, 0);
+				}
+				else {
+					draw_set_color(color_from_floats(layer->mask_opacity, layer->mask_opacity, layer->mask_opacity, 1.0));
+				}
+
+				tex = slot_layer_is_mask(g_context->layer)      ? layer->texpaint
+				      : ui_view2d_tex_type == PAINT_TEX_BASE    ? layer->texpaint
+				      : ui_view2d_tex_type == PAINT_TEX_OPACITY ? layer->texpaint
+				      : ui_view2d_tex_type == PAINT_TEX_NORMAL  ? layer->texpaint_nor
+				                                                : layer->texpaint_pack;
+
+				channel = slot_layer_is_mask(g_context->layer)        ? 1
+				          : ui_view2d_tex_type == PAINT_TEX_OCCLUSION ? 1
+				          : ui_view2d_tex_type == PAINT_TEX_ROUGHNESS ? 2
+				          : ui_view2d_tex_type == PAINT_TEX_METALLIC  ? 3
+				          : ui_view2d_tex_type == PAINT_TEX_OPACITY   ? 4
+				          : ui_view2d_tex_type == PAINT_TEX_HEIGHT    ? 4
+				          : ui_view2d_tex_type == PAINT_TEX_NORMAL    ? 5
+				                                                      : 0;
 			}
-
-			tex = slot_layer_is_mask(g_context->layer)      ? layer->texpaint
-			      : ui_view2d_tex_type == PAINT_TEX_BASE    ? layer->texpaint
-			      : ui_view2d_tex_type == PAINT_TEX_OPACITY ? layer->texpaint
-			      : ui_view2d_tex_type == PAINT_TEX_NORMAL  ? layer->texpaint_nor
-			                                                : layer->texpaint_pack;
-
-			channel = slot_layer_is_mask(g_context->layer)        ? 1
-			          : ui_view2d_tex_type == PAINT_TEX_OCCLUSION ? 1
-			          : ui_view2d_tex_type == PAINT_TEX_ROUGHNESS ? 2
-			          : ui_view2d_tex_type == PAINT_TEX_METALLIC  ? 3
-			          : ui_view2d_tex_type == PAINT_TEX_OPACITY   ? 4
-			          : ui_view2d_tex_type == PAINT_TEX_HEIGHT    ? 4
-			          : ui_view2d_tex_type == PAINT_TEX_NORMAL    ? 5
-			                                                      : 0;
 		}
 		else if (ui_view2d_type == VIEW_2D_TYPE_FONT) {
 			tex = g_context->font->image;

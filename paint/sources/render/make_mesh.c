@@ -504,6 +504,20 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 			                                        color_get_gb(c) / 255.0, color_get_bb(c) / 255.0));
 		}
 
+		if (last_pass && bake_show_overlay && bake_paint_mode != BAKE_PAINT_NORMAL) {
+			node_shader_add_texture(kong, "texbake_overlay", "_texbake_overlay");
+			node_shader_write_frag(kong, string_tmp("float bake_ov = sample_lod(texbake_overlay, sampler_linear, %s, 0.0).r;", tex_coord_layer));
+			if (bake_paint_mode == BAKE_PAINT_SKEW) {
+				node_shader_write_frag(kong, "basecol = lerp(basecol, lerp(float3(0.15, 0.85, 0.35), float3(1.0, 0.18, 0.15), bake_ov), 0.55);");
+			}
+			else {
+				node_shader_write_frag(kong, "float3 ov_col = float3(0.5, 0.5, 0.5);");
+				node_shader_write_frag(kong, "if (bake_ov < 0.5) { ov_col = lerp(float3(0.15, 0.4, 1.0), float3(0.5, 0.5, 0.5), bake_ov * 2.0); }");
+				node_shader_write_frag(kong, "else { ov_col = lerp(float3(0.5, 0.5, 0.5), float3(1.0, 0.55, 0.15), (bake_ov - 0.5) * 2.0); }");
+				node_shader_write_frag(kong, "basecol = lerp(basecol, ov_col, 0.55);");
+			}
+		}
+
 		if (last_pass && draw_wireframe) {
 			node_shader_write_frag(kong, string_tmp("float wireframe = sample_lod(texuvmap, sampler_linear, %s, 0.0).a;", tex_coord_layer));
 			node_shader_write_frag(kong, "basecol = basecol * (1.0 - wireframe * 0.25);");

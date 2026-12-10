@@ -438,6 +438,49 @@ static void queue_buffer_destroy(VkBuffer buf, VkDeviceMemory mem) {
 	buffers_to_destroy_count++;
 }
 
+static uint32_t memory_type_fallback_non_local(uint32_t type_bits) {
+	uint32_t     best_index = UINT32_MAX;
+	VkDeviceSize best_size  = 0;
+	for (uint32_t i = 0; i < memory_properties.memoryTypeCount; i++) {
+		if (!(type_bits & (1u << i))) {
+			continue;
+		}
+		VkFlags flags = memory_properties.memoryTypes[i].propertyFlags;
+		if (flags & VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD) {
+			continue;
+		}
+		if (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+			continue;
+		}
+		uint32_t     heap_index = memory_properties.memoryTypes[i].heapIndex;
+		VkDeviceSize heap_size  = memory_properties.memoryHeaps[heap_index].size;
+		if (heap_size > best_size) {
+			best_size  = heap_size;
+			best_index = i;
+		}
+	}
+	return best_index;
+}
+
+static VkResult vk_alloc_memory_fallback(VkMemoryAllocateInfo *alloc_info, uint32_t type_bits, VkFlags preferred_props, VkDeviceMemory *out_mem) {
+	alloc_info->memoryTypeIndex = memory_type_from_properties(type_bits, preferred_props);
+	VkResult result             = vkAllocateMemory(device, alloc_info, NULL, out_mem);
+	if (result != VK_SUCCESS && (buffers_to_destroy_count > 0 || gpu_cleanup_pending())) {
+		gpu_execute_and_wait();
+		gpu_cleanup_internal();
+		gpu_cleanup();
+		result = vkAllocateMemory(device, alloc_info, NULL, out_mem);
+	}
+	if (result != VK_SUCCESS && (preferred_props & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+		uint32_t fb_idx = memory_type_fallback_non_local(type_bits);
+		if (fb_idx != UINT32_MAX) {
+			alloc_info->memoryTypeIndex = fb_idx;
+			result                      = vkAllocateMemory(device, alloc_info, NULL, out_mem);
+		}
+	}
+	return result;
+}
+
 void gpu_render_target_init2(gpu_texture_t *target, uint32_t width, uint32_t height, gpu_texture_format_t format, int framebuffer_index) {
 	target->width     = width;
 	target->height    = height;
@@ -492,16 +535,7 @@ void gpu_render_target_init2(gpu_texture_t *target, uint32_t width, uint32_t hei
 	    .sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 	    .allocationSize = memory_reqs.size,
 	};
-	allocation_nfo.memoryTypeIndex = memory_type_from_properties(memory_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	VkResult result                = vkAllocateMemory(device, &allocation_nfo, NULL, &target->impl.mem);
-
-	if (result != VK_SUCCESS && gpu_cleanup_pending()) {
-		gpu_execute_and_wait();
-		gpu_cleanup_internal();
-		gpu_cleanup();
-		gpu_render_target_init2(target, width, height, format, framebuffer_index);
-		return;
-	}
+	vk_alloc_memory_fallback(&allocation_nfo, memory_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &target->impl.mem);
 
 	vkBindImageMemory(device, target->impl.image, target->impl.mem, 0);
 	set_image_layout(target->impl.image, format == GPU_TEXTURE_FORMAT_D32 ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
@@ -2219,10 +2253,8 @@ void gpu_texture_init_from_bytes(gpu_texture_t *texture, void *data, uint32_t wi
 	    .sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 	    .allocationSize = mem_reqs.size,
 	};
-	mem_alloc.memoryTypeIndex = memory_type_from_properties(mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-	VkResult result           = vkAllocateMemory(device, &mem_alloc, NULL, &texture->impl.mem);
-
-	if (result != VK_SUCCESS && gpu_cleanup_pending()) {
+	vk_alloc_memory_fallback(&mem_alloc, mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->impl.mem);
+	if (false) {
 		gpu_execute_and_wait();
 		gpu_cleanup_internal();
 		gpu_cleanup();
@@ -2381,22 +2413,13 @@ void _gpu_buffer_init(VkBuffer *buf, VkDeviceMemory *mem, VkDeviceSize size, uin
 	    .sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
 	    .allocationSize = mem_reqs.size,
 	};
-	mem_alloc.memoryTypeIndex                            = memory_type_from_properties(mem_reqs.memoryTypeBits, memory_requirements);
 	VkMemoryAllocateFlagsInfo memory_allocate_flags_info = {0};
 	if (raytrace) {
 		memory_allocate_flags_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
 		memory_allocate_flags_info.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
 		mem_alloc.pNext                  = &memory_allocate_flags_info;
 	}
-	VkResult result = vkAllocateMemory(device, &mem_alloc, NULL, mem);
-
-	if (result != VK_SUCCESS && gpu_cleanup_pending()) {
-		gpu_execute_and_wait();
-		gpu_cleanup_internal();
-		gpu_cleanup();
-		_gpu_buffer_init(buf, mem, size, usage, memory_requirements);
-		return;
-	}
+	vk_alloc_memory_fallback(&mem_alloc, mem_reqs.memoryTypeBits, memory_requirements, mem);
 
 	vkBindBufferMemory(device, *buf, *mem, 0);
 }
@@ -3231,12 +3254,11 @@ static void create_address_buffer(VkDeviceSize size, VkBufferUsageFlags usage, V
 	    .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR,
 	};
 	VkMemoryAllocateInfo alloc_info = {
-	    .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-	    .pNext           = &flags_info,
-	    .allocationSize  = requirements.size,
-	    .memoryTypeIndex = memory_type_from_properties(requirements.memoryTypeBits, properties),
+	    .sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	    .pNext          = &flags_info,
+	    .allocationSize = requirements.size,
 	};
-	vkAllocateMemory(device, &alloc_info, NULL, memory);
+	vk_alloc_memory_fallback(&alloc_info, requirements.memoryTypeBits, properties, memory);
 	vkBindBufferMemory(device, *buffer, *memory, 0);
 }
 

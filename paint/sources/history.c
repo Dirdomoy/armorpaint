@@ -606,10 +606,17 @@ void history_undo() {
 		else { // Paint operation
 			history_undo_i    = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
 			slot_layer_t *lay = history_undo_slot(history_undo_i);
-			context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
-			context_set_layer(g_project->_->layers->buffer[step->layer]);
-			slot_layer_swap(g_context->layer, lay);
-			g_context->layer_preview_dirty = true;
+			slot_layer_t *bake_ctrl = bake_groups_layer_from_history_id(step->layer);
+			if (bake_ctrl != NULL) {
+				slot_layer_swap(bake_ctrl, lay);
+				bake_groups_on_control_map_changed(step->object);
+			}
+			else {
+				context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
+				context_set_layer(g_project->_->layers->buffer[step->layer]);
+				slot_layer_swap(g_context->layer, lay);
+				g_context->layer_preview_dirty = true;
+			}
 		}
 
 		history_undos--;
@@ -887,12 +894,19 @@ void history_redo() {
 			ui_nodes_hwnd->redraws = 2;
 		}
 		else { // Paint operation
-			slot_layer_t *lay = history_undo_slot(history_undo_i);
-			context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
-			context_set_layer(g_project->_->layers->buffer[step->layer]);
-			slot_layer_swap(g_context->layer, lay);
-			g_context->layer_preview_dirty = true;
-			history_undo_i                 = (history_undo_i + 1) % g_config->undo_steps;
+			slot_layer_t *lay       = history_undo_slot(history_undo_i);
+			slot_layer_t *bake_ctrl = bake_groups_layer_from_history_id(step->layer);
+			if (bake_ctrl != NULL) {
+				slot_layer_swap(bake_ctrl, lay);
+				bake_groups_on_control_map_changed(step->object);
+			}
+			else {
+				context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
+				context_set_layer(g_project->_->layers->buffer[step->layer]);
+				slot_layer_swap(g_context->layer, lay);
+				g_context->layer_preview_dirty = true;
+			}
+			history_undo_i = (history_undo_i + 1) % g_config->undo_steps;
 		}
 
 		history_undos++;
@@ -980,7 +994,9 @@ history_step_t *history_push(history_action_t action) {
 	}
 
 	i32 opos = array_index_of(g_project->_->paint_objects, g_context->paint_object);
-	i32 lpos = array_index_of(g_project->_->layers, g_context->layer);
+	i32 lpos = (g_context->layer->id == BAKE_SKEW_LAYER_ID || g_context->layer->id == BAKE_OFFSET_LAYER_ID)
+	               ? g_context->layer->id
+	               : array_index_of(g_project->_->layers, g_context->layer);
 	i32 mpos = array_index_of(g_project->_->materials, g_context->material);
 	i32 bpos = array_index_of(g_project->_->brushes, g_context->brush);
 

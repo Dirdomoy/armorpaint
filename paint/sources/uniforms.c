@@ -119,6 +119,9 @@ f32 uniforms_ext_f32_link(object_t *object, shader_data_t *mat, char *link) {
 	else if (string_equals(link, "_sculpt_cloth_drag")) {
 		return sculpt_get_cloth_drag();
 	}
+	else if (string_equals(link, "_bake_paint_value")) {
+		return bake_paint_value;
+	}
 	else if (string_equals(link, "_particle_radius")) {
 		i32 idx           = g_context->particle_index;
 		f32 speed         = g_context->particles[idx].body != NULL ? physics_body_get_speed(g_context->particles[idx].body) : 0.0f;
@@ -437,6 +440,10 @@ gpu_texture_t *uniforms_ext_tex_link(object_t *object, shader_data_t *mat, char 
 	else if (string_equals(link, "_texplugin_overlay")) {
 		plugin_tool_t *t = plugin_tool_overlay();
 		return t != NULL ? t->overlay : ((render_target_t *)any_map_get(render_path_render_targets, "empty_black"))->_image;
+	}
+	else if (string_equals(link, "_texbake_overlay")) {
+		gpu_texture_t *t = bake_groups_get_active_control_map();
+		return t != NULL ? t : ((render_target_t *)any_map_get(render_path_render_targets, "empty_black"))->_image;
 	}
 	else if (string_equals(link, "_texcolorid")) {
 		if (g_project->_->assets->length == 0) {

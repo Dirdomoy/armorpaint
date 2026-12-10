@@ -2,20 +2,22 @@
 cbuffer constant_buffer {
 	float4 v0; // x: mode (0=NormalWS, 1=Height, 2=ID, 3=Curvature, 4=PackHeightToAlpha, 5=Pad1px, 6=AO, 7=Bent, 8=Thick, 9=BilateralDenoise), y: ray_offset, z: ray_distance, w: group_index or frame
 	float4 v1; // x: ao_strength, y: up_axis, z: curv_strength, w: id_seed_offset
-	float4 v2;
+	float4 v2; // x: use_skew_map, y: use_offset_map, z: use_flat_normal, w: unused
 	float4 v3;
 	float4 v4;
 };
 
-bvh   scene;
-tex2d render_target;
-tex2d mytexture0;
-tex2d mytexture1;
-tex2d mytexture2;
-tex2d mytexture_env;
-tex2d mytexture_sobol;
-tex2d mytexture_scramble;
-tex2d mytexture_rank;
+bvh     scene;
+tex2d   render_target;
+tex2d   mytexture0;
+tex2d   mytexture1;
+tex2d   mytexture2;
+tex2d   mytexture_env;
+tex2d   mytexture_sobol;
+tex2d   mytexture_scramble;
+tex2d   mytexture_rank;
+tex2d   mytexture_env_cdf;
+sampler sampler_linear;
 
 const float INV_S16    = 0.000030518509476;
 const float PI2        = 6.283185307;
@@ -25,6 +27,7 @@ struct hp_hit {
 	bool   hit;
 	float3 pos;
 	float3 nor;
+	float3 gnor;
 	float  dist;
 	uint   geom;
 };
@@ -93,6 +96,7 @@ hp_hit trace_hp(float3 base_pos, float3 ray_dir, float eff_off, float ray_dist) 
 	res.hit  = false;
 	res.pos  = base_pos;
 	res.nor  = ray_dir;
+	res.gnor = ray_dir;
 	res.dist = eff_off;
 	res.geom = uint(0);
 
@@ -103,14 +107,14 @@ hp_hit trace_hp(float3 base_pos, float3 ray_dir, float eff_off, float ray_dist) 
 	r.max       = ray_dist + eff_off;
 
 	float total_t = 0.0;
-	for (int step = 0; step < 3; step += 1) {
+	for (int step = 0; step < 6; step += 1) {
 		ray_query q;
 		ray_query_trace(q, scene, r);
 		if (!ray_query_hit(q)) {
-			return res;
+			break;
 		}
-		float hit_t = ray_query_distance(q);
-		total_t += hit_t;
+		float hit_t  = ray_query_distance(q);
+		float cand_t = total_t + hit_t;
 
 		float2   bary  = ray_query_barycentrics(q);
 		uint4    a0    = ray_query_vertex(q, 0);
@@ -137,21 +141,77 @@ hp_hit trace_hp(float3 base_pos, float3 ray_dir, float eff_off, float ray_dist) 
 		float3   n    = normalize(o2w * n_obj);
 		float3   ng_w = normalize(o2w * ng);
 
-		if (dot(ng_w, ray_dir) > 0.0 || step == 2) {
+		if (dot(ng_w, ray_dir) > 0.001) {
 			res.hit  = true;
 			res.pos  = r.origin + r.direction * hit_t;
 			res.nor  = n;
-			res.dist = total_t;
+			res.gnor = ng_w;
+			res.dist = cand_t;
 			res.geom = ray_query_geometry(q);
-			return res;
+			break;
 		}
 
-		float adv = hit_t + 0.0004;
-		total_t += 0.0004;
+		float adv = hit_t + 0.0002;
+		total_t += adv;
 		r.origin = r.origin + r.direction * adv;
 		r.max    = r.max - adv;
-		if (r.max <= 0.0004) {
-			return res;
+		if (r.max <= 0.0002) {
+			break;
+		}
+	}
+	if (!res.hit) {
+		ray ro;
+		ro.origin    = base_pos - ray_dir * 0.0002;
+		ro.direction = ray_dir;
+		ro.min       = 0.0001;
+		ro.max       = max(eff_off * 4.0, 0.015);
+		for (int ostep = 0; ostep < 3; ostep += 1) {
+			ray_query qo;
+			ray_query_trace(qo, scene, ro);
+			if (!ray_query_hit(qo)) {
+				break;
+			}
+			float  ohit_t = ray_query_distance(qo);
+			float2 obary  = ray_query_barycentrics(qo);
+			uint4  oa0    = ray_query_vertex(qo, 0);
+			uint4  oa1    = ray_query_vertex(qo, 1);
+			uint4  oa2    = ray_query_vertex(qo, 2);
+			float2 ozw0   = s16_to_f32(oa0.y);
+			float2 ozw1   = s16_to_f32(oa1.y);
+			float2 ozw2   = s16_to_f32(oa2.y);
+			float3 ovp0   = float3(s16_to_f32(oa0.x), ozw0.x);
+			float3 ovp1   = float3(s16_to_f32(oa1.x), ozw1.x);
+			float3 ovp2   = float3(s16_to_f32(oa2.x), ozw2.x);
+			float3 ovn0   = float3(s16_to_f32(oa0.z), ozw0.y);
+			float3 ovn1   = float3(s16_to_f32(oa1.z), ozw1.y);
+			float3 ovn2   = float3(s16_to_f32(oa2.z), ozw2.y);
+			float3 on_obj = hit_attribute(ovn0, ovn1, ovn2, obary);
+			float3 ong    = cross(ovp1 - ovp0, ovp2 - ovp0);
+			if (dot(ong, ong) <= 0.00000000000000000001) {
+				ong = on_obj;
+			}
+			if (dot(ong, on_obj) < 0.0) {
+				ong = -ong;
+			}
+			float3x3 oo2w  = ray_query_object_to_world(qo);
+			float3   on    = normalize(oo2w * on_obj);
+			float3   ong_w = normalize(oo2w * ong);
+			if (dot(ong_w, ray_dir) > 0.001) {
+				float out_dist = ohit_t - 0.0002;
+				res.hit  = true;
+				res.pos  = ro.origin + ro.direction * ohit_t;
+				res.nor  = on;
+				res.gnor = ong_w;
+				res.dist = eff_off - out_dist;
+				res.geom = ray_query_geometry(qo);
+				break;
+			}
+			float oadv = ohit_t + 0.0002;
+			ro.origin  = ro.origin + ro.direction * oadv;
+			ro.max     = ro.max - oadv;
+			if (ro.max <= 0.0002) {
+				break;
+			}
 		}
 	}
 	return res;
@@ -260,6 +320,51 @@ float sample_curv_ring(int cx, int cy, int max_x, int max_y, int r, float3 pos, 
 		cy_val = dot(wn_d - wn_u, ty_raw / ty_len) * cy_scale;
 	}
 	return (cx_val + cy_val) * 0.5;
+}
+
+float3 get_ray_dir(uint2 pix, int w, int h, float3 avg_n) {
+	if (constant_buffer.v2.x > 0.5 && constant_buffer.v2.z > 0.5) {
+		float2 uv = (float2(float(pix.x), float(pix.y)) + float2(0.5, 0.5)) / float2(float(w), float(h));
+		float  sk = clamp(sample_lod(mytexture_env, sampler_linear, uv, 0.0).r, 0.0, 1.0);
+		if (sk > 0.001) {
+			float4 fn_tex = mytexture2[pix];
+			if (fn_tex.a > 0.0) {
+				float3 flat_n  = normalize(fn_tex.rgb);
+				float3 blended = avg_n * (1.0 - sk) + flat_n * sk;
+				float  blen    = length(blended);
+				if (blen > 0.0001) {
+					return blended / blen;
+				}
+			}
+		}
+	}
+	return avg_n;
+}
+
+float eval_offset_curve(float ov, float base_off) {
+	if (abs(ov - 0.50196) < 0.003) {
+		return max(base_off, 0.0001);
+	}
+	if (ov < 0.50196) {
+		float t = clamp(ov / 0.50196, 0.0, 1.0);
+		return max(lerp(base_off * 0.15, base_off, t), 0.0002);
+	}
+	float t = clamp((ov - 0.50196) / (1.0 - 0.50196), 0.0, 1.0);
+	return max(lerp(base_off, base_off * 2.5, t), 0.0002);
+}
+
+float get_eff_offset(uint2 pix, int w, int h, float base_off) {
+	if (constant_buffer.v2.y > 0.5) {
+		float2 inv_dim = float2(1.0 / float(w), 1.0 / float(h));
+		float2 uv      = (float2(float(pix.x), float(pix.y)) + float2(0.5, 0.5)) * inv_dim;
+		float2 d       = inv_dim * float2(0.75, 0.75);
+		float  ov      = (sample_lod(mytexture_env_cdf, sampler_linear, uv + float2(-d.x, -d.y), 0.0).r +
+		                  sample_lod(mytexture_env_cdf, sampler_linear, uv + float2(d.x, -d.y), 0.0).r +
+		                  sample_lod(mytexture_env_cdf, sampler_linear, uv + float2(-d.x, d.y), 0.0).r +
+		                  sample_lod(mytexture_env_cdf, sampler_linear, uv + float2(d.x, d.y), 0.0).r) * 0.25;
+		return eval_offset_curve(clamp(ov, 0.0, 1.0), base_off);
+	}
+	return max(base_off, 0.0001);
 }
 
 #[compute, threads(8, 8, 1)]
@@ -418,8 +523,9 @@ void raytrace() {
 	}
 
 	float3 smooth_n = normalize(mytexture1[id.xy].rgb);
-	float3 ray_dir  = smooth_n;
-	float  eff_off  = max(constant_buffer.v0.y, 0.0001);
+	float  base_off = max(constant_buffer.v0.y, 0.0001);
+	float3 ray_dir  = get_ray_dir(id.xy, int(dim.x), int(dim.y), smooth_n);
+	float  eff_off  = get_eff_offset(id.xy, int(dim.x), int(dim.y), base_off);
 	float  ray_dist = max(constant_buffer.v0.z, 0.001);
 	float3 half3    = float3(0.5, 0.5, 0.5);
 
@@ -431,7 +537,19 @@ void raytrace() {
 		float3 dp_dx = float3(0.0, 0.0, 0.0);
 		float3 dp_dy = float3(0.0, 0.0, 0.0);
 		if (t_r.a > 0.0 && t_l.a > 0.0) {
-			dp_dx = (t_r.rgb - t_l.rgb) * 0.5;
+			float3 d1 = t_r.rgb - pos;
+			float3 d2 = pos - t_l.rgb;
+			float  l1 = length(d1);
+			float  l2 = length(d2);
+			if (l1 > l2 * 2.5) {
+				dp_dx = d2;
+			}
+			else if (l2 > l1 * 2.5) {
+				dp_dx = d1;
+			}
+			else {
+				dp_dx = (d1 + d2) * 0.5;
+			}
 		}
 		else if (t_r.a > 0.0) {
 			dp_dx = t_r.rgb - pos;
@@ -440,7 +558,19 @@ void raytrace() {
 			dp_dx = pos - t_l.rgb;
 		}
 		if (t_d.a > 0.0 && t_u.a > 0.0) {
-			dp_dy = (t_d.rgb - t_u.rgb) * 0.5;
+			float3 d1 = t_d.rgb - pos;
+			float3 d2 = pos - t_u.rgb;
+			float  l1 = length(d1);
+			float  l2 = length(d2);
+			if (l1 > l2 * 2.5) {
+				dp_dy = d2;
+			}
+			else if (l2 > l1 * 2.5) {
+				dp_dy = d1;
+			}
+			else {
+				dp_dy = (d1 + d2) * 0.5;
+			}
 		}
 		else if (t_d.a > 0.0) {
 			dp_dy = t_d.rgb - pos;
@@ -465,26 +595,31 @@ void raytrace() {
 				float  w  = wx * wy;
 				float3 sp = pos + dp_dx * (float(sx) * 0.45) + dp_dy * (float(sy) * 0.45);
 				hp_hit hs = trace_hp(sp, ray_dir, eff_off, ray_dist);
-				if (mode == 0) {
-					n_acc += hs.nor * w;
-				}
-				else {
-					float dh = 0.5;
-					if (hs.hit) {
-						dh = saturate(0.5 + (eff_off - hs.dist) / (2.0 * eff_off));
+				if (hs.hit) {
+					if (mode == 0) {
+						n_acc += hs.nor * w;
 					}
-					h_acc += dh * w;
+					else {
+						float dh = saturate(0.5 + (eff_off - hs.dist) / (2.0 * base_off));
+						h_acc += dh * w;
+					}
 					w_acc += w;
 				}
 			}
 		}
 
 		if (mode == 0) {
-			float3 n_avg         = normalize(n_acc);
+			float3 n_avg = smooth_n;
+			if (w_acc > 0.0001 && dot(n_acc, n_acc) > 0.0001) {
+				n_avg = normalize(n_acc);
+			}
 			render_target[id.xy] = float4(n_avg * half3 + half3, 1.0);
 		}
 		else {
-			float ha             = h_acc / w_acc;
+			float ha = 0.5;
+			if (w_acc > 0.0001) {
+				ha = h_acc / w_acc;
+			}
 			render_target[id.xy] = float4(ha, ha, ha, 1.0);
 		}
 		return;
@@ -515,7 +650,7 @@ void raytrace() {
 	sr.max = ray_dist;
 
 	if (mode == 6) {
-		sr.origin   = h.pos + h.nor * bias;
+		sr.origin   = h.pos + h.gnor * bias;
 		float accum = 0.0;
 		for (int i = 0; i < AO_SAMPLES; i += 1) {
 			sr.direction = cos_weighted_hemisphere_direction(id, h.nor, i, i, frame);
@@ -535,7 +670,7 @@ void raytrace() {
 	}
 
 	if (mode == 7) {
-		sr.origin    = h.pos + h.nor * bias;
+		sr.origin    = h.pos + h.gnor * bias;
 		float3 accum = float3(0.0, 0.0, 0.0);
 		for (int i = 0; i < AO_SAMPLES; i += 1) {
 			sr.direction = cos_weighted_hemisphere_direction(id, h.nor, i, i, frame);
@@ -558,7 +693,7 @@ void raytrace() {
 	}
 
 	// mode == 8: Thickness
-	sr.origin   = h.pos - h.nor * bias;
+	sr.origin   = h.pos - h.gnor * bias;
 	float accum = 0.0;
 	for (int i = 0; i < AO_SAMPLES; i += 1) {
 		sr.direction = cos_weighted_hemisphere_direction(id, -h.nor, i, i, frame);
