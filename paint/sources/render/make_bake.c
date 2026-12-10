@@ -54,8 +54,9 @@ void make_bake_run(node_shader_context_t *con, node_shader_t *kong) {
 		node_shader_write_frag(kong, "	float3 bake_b = bake_tv - n * dot(n, bake_tv) - bake_t * dot(bake_t, bake_tv);");
 		node_shader_write_frag(kong, "	if (dot(bake_b, bake_b) > dot(bake_tv, bake_tv) * 0.000001) {");
 		node_shader_write_frag(kong, "		bake_b = normalize(bake_b);");
+		node_shader_write_frag(kong, "		float bake_nz = max(dot(n0, n), 0.05);");
 		node_shader_write_frag(
-		    kong, "		res = normalize(float3(dot(n0, bake_t), 0.0 - dot(n0, bake_b), dot(n0, n))) * float3(0.5, 0.5, 0.5) + float3(0.5, 0.5, 0.5);");
+		    kong, "		res = normalize(float3(dot(n0, bake_t), 0.0 - dot(n0, bake_b), bake_nz)) * float3(0.5, 0.5, 0.5) + float3(0.5, 0.5, 0.5);");
 		node_shader_write_frag(kong, "	}");
 		node_shader_write_frag(kong, "}");
 		node_shader_write_frag(kong, "output[0] = float4(res, 1.0);");

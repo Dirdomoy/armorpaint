@@ -1112,13 +1112,27 @@ bool render_path_paint_paint_enabled() {
 	return !fill_layer && !group_layer && !g_context->foreground_event && !self_in_material;
 }
 
+static bool bake_paint_redirect_active(void) {
+	return bake_paint_mode != BAKE_PAINT_NORMAL && !g_context->material_preview && !g_context->decal_preview && g_context->tool != TOOL_TYPE_BAKE &&
+	       g_context->tool != TOOL_TYPE_PICKER && g_context->tool != TOOL_TYPE_MATERIAL && g_context->tool != TOOL_TYPE_CURSOR &&
+	       g_context->tool != TOOL_TYPE_COLORID;
+}
+
 void render_path_paint_begin() {
 	if (render_path_paint_live_layer_drawn > 0) {
 		render_path_paint_live_layer_drawn--;
 	}
 
+	bool          redirect    = bake_paint_redirect_active();
+	slot_layer_t *saved_layer = g_context->layer;
+	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
+	if (ctrl_layer != NULL) {
+		g_context->layer = ctrl_layer;
+	}
+
 	if (g_context->layer->texpaint_sculpt != NULL) {
 		render_path_sculpt_begin();
+		g_context->layer = saved_layer;
 		return;
 	}
 
@@ -1128,6 +1142,7 @@ void render_path_paint_begin() {
 	}
 
 	if (!render_path_paint_paint_enabled()) {
+		g_context->layer = saved_layer;
 		return;
 	}
 
@@ -1144,10 +1159,12 @@ void render_path_paint_begin() {
 		render_path_paint_set_plane_mesh();
 	}
 
-	if (g_config->brush_live && g_context->pdirty <= 0 && g_context->ddirty <= 0 && g_context->brush_time == 0) {
+	if (!redirect && g_config->brush_live && g_context->pdirty <= 0 && g_context->ddirty <= 0 && g_context->brush_time == 0) {
 		// Depth is unchanged, draw before gbuffer gets updated
 		render_path_paint_commands_live_brush();
 	}
+
+	g_context->layer = saved_layer;
 }
 
 void render_path_paint_end() {
@@ -1156,7 +1173,15 @@ void render_path_paint_end() {
 	g_context->last_paint_vec_x = g_context->paint_vec.x;
 	g_context->last_paint_vec_y = g_context->paint_vec.y;
 
+	bool          redirect    = bake_paint_redirect_active();
+	slot_layer_t *saved_layer = g_context->layer;
+	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
+	if (ctrl_layer != NULL) {
+		g_context->layer = ctrl_layer;
+	}
+
 	if (!render_path_paint_paint_enabled()) {
+		g_context->layer = saved_layer;
 		return;
 	}
 
@@ -1165,6 +1190,7 @@ void render_path_paint_end() {
 	}
 
 	g_context->pdirty--;
+	g_context->layer = saved_layer;
 }
 
 static void render_path_paint_commands_low_poly() {
@@ -1246,11 +1272,19 @@ void render_path_paint_clear_blend() {
 }
 
 void render_path_paint_draw() {
+	bool          redirect    = bake_paint_redirect_active();
+	slot_layer_t *saved_layer = g_context->layer;
+	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
+	if (ctrl_layer != NULL) {
+		g_context->layer = ctrl_layer;
+	}
+
 	if (!render_path_paint_paint_enabled()) {
+		g_context->layer = saved_layer;
 		return;
 	}
 
-	if (g_config->brush_live && g_context->pdirty <= 0 && g_context->ddirty > 0 && g_context->brush_time == 0) {
+	if (!redirect && g_config->brush_live && g_context->pdirty <= 0 && g_context->ddirty > 0 && g_context->brush_time == 0) {
 		// gbuffer has been updated now but brush will lag 1 frame
 		render_path_paint_commands_live_brush();
 	}
@@ -1260,6 +1294,9 @@ void render_path_paint_draw() {
 
 		if (g_context->pdirty > 0) {
 			render_path_paint_dilated = false;
+			if (redirect) {
+				bake_groups_mark_stroke_dirty(g_context->paint2d);
+			}
 		}
 
 		if (g_context->tool == TOOL_TYPE_BAKE) {
@@ -1344,6 +1381,8 @@ void render_path_paint_draw() {
 	if (g_context->paint2d) {
 		render_path_paint_restore_plane_mesh();
 	}
+
+	g_context->layer = saved_layer;
 }
 
 void render_path_paint_set_plane_mesh() {

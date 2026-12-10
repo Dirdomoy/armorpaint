@@ -643,13 +643,28 @@ node_shader_context_t *make_paint_run_context(material_t *data, char *context_id
 		node_shader_write_frag(kong, "height = 0.0;");
 	}
 
+	bool bake_ctrl_paint = bake_paint_mode != BAKE_PAINT_NORMAL && g_context->tool != TOOL_TYPE_BAKE && g_context->tool != TOOL_TYPE_PICKER &&
+	                       g_context->tool != TOOL_TYPE_MATERIAL && g_context->tool != TOOL_TYPE_CURSOR && g_context->tool != TOOL_TYPE_COLORID;
+
+	if (bake_ctrl_paint && g_context->tool != TOOL_TYPE_BLUR && g_context->tool != TOOL_TYPE_CLONE) {
+		node_shader_write_frag(kong, "opacity = constants.brush_opacity;");
+		if (g_context->tool == TOOL_TYPE_ERASER) {
+			f32 def_val = bake_paint_mode == BAKE_PAINT_OFFSET ? 0.5f : 0.0f;
+			node_shader_write_frag(kong, string_tmp("basecol = float3(%f, %f, %f);", def_val, def_val, def_val));
+		}
+		else {
+			node_shader_add_constant(kong, "float bake_paint_value", "_bake_paint_value");
+			node_shader_write_frag(kong, "basecol = float3(constants.bake_paint_value, constants.bake_paint_value, constants.bake_paint_value);");
+		}
+	}
+
 	// Output
 	node_shader_add_texture(kong, tex_nor_src, tex_nor_link);
 	node_shader_add_texture(kong, tex_pack_src, tex_pack_link);
 	node_shader_write_frag(kong, string_tmp("float4 sample_nor_undo = sample_lod(%s, sampler_linear, sample_tc, 0.0);", tex_nor_src));
 	node_shader_write_frag(kong, string_tmp("float4 sample_pack_undo = sample_lod(%s, sampler_linear, sample_tc, 0.0);", tex_pack_src));
 
-	bool is_mask = slot_layer_is_mask(g_context->layer);
+	bool is_mask = slot_layer_is_mask(g_context->layer) || bake_ctrl_paint;
 	if (g_context->tool == TOOL_TYPE_ERASER && !is_mask) {
 		node_shader_write_frag(kong, "float out_a = sample_undo.a * (1.0 - str);");
 		node_shader_write_frag(kong, "output[0] = float4(sample_undo.rgb, out_a);");
@@ -659,6 +674,9 @@ node_shader_context_t *make_paint_run_context(material_t *data, char *context_id
 		node_shader_write_frag(kong, "float out_a = str + sample_undo.a * (1.0 - t_blur);");
 		node_shader_write_frag(kong,
 		                       "output[0] = float4((basecol * t_blur + sample_undo.rgb * sample_undo.a * (1.0 - t_blur)) / max(out_a, 0.0000001), out_a);");
+	}
+	else if (bake_ctrl_paint) {
+		node_shader_write_frag(kong, "output[0] = float4(lerp(sample_undo.rgb, basecol, str), 1.0);");
 	}
 	else if (g_context->layer->fill_material != NULL) {
 		node_shader_write_frag(kong, string_tmp("output[0] = float4(%s, %s);",
@@ -705,6 +723,9 @@ node_shader_context_t *make_paint_run_context(material_t *data, char *context_id
 
 	if (is_mask) {
 		// Base color only
+		if (bake_ctrl_paint) {
+			con_paint->data->color_writes_red->buffer[0] = true;
+		}
 		con_paint->data->color_writes_green->buffer[0] = false;
 		con_paint->data->color_writes_blue->buffer[0]  = false;
 		con_paint->data->color_writes_alpha->buffer[0] = false;

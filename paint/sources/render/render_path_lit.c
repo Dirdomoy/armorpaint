@@ -16,6 +16,7 @@ void render_path_lit_draw() {
 	if (!args_player) {
 		render_path_set_target("gbuffer1", NULL, "main", GPU_CLEAR_NONE, 0, 0.0);
 		render_grid();
+		bake_groups_draw_3d_previews();
 		render_path_set_target("gbuffer1", NULL, NULL, GPU_CLEAR_NONE, 0, 0.0);
 		render_compass();
 		render_envsphere();

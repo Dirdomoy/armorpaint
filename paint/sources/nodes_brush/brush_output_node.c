@@ -137,7 +137,7 @@ void brush_output_node_run() {
 	}
 
 	// Do not paint over groups
-	if (!picking_object && slot_layer_is_group(g_context->layer)) {
+	if (!picking_object && bake_paint_mode == BAKE_PAINT_NORMAL && slot_layer_is_group(g_context->layer)) {
 		return;
 	}
 
@@ -145,7 +145,7 @@ void brush_output_node_run() {
 		return;
 	}
 
-	if (!picking_object && !slot_layer_is_visible(g_context->layer) && !g_context->paint2d) {
+	if (!picking_object && bake_paint_mode == BAKE_PAINT_NORMAL && !slot_layer_is_visible(g_context->layer) && !g_context->paint2d) {
 		return;
 	}
 

@@ -4,11 +4,35 @@
 any_array_t      *bake_groups              = NULL;
 i32               bake_group_active        = -1;
 u32               bake_maps_mask           = BAKE_MAP_NORMAL | BAKE_MAP_AO;
-f32               bake_global_ray_offset   = 0.03f;
+f32               bake_global_ray_offset   = 0.01f;
 f32               bake_global_ray_distance = 1.0f;
 bake_paint_mode_t bake_paint_mode          = BAKE_PAINT_NORMAL;
 bool              bake_auto_rebake         = true;
+bool              bake_quick_auto_rebake   = true;
 bool              bake_show_overlay        = false;
+bool              bake_show_cage           = false;
+f32               bake_cage_opacity        = 0.35f;
+bool              bake_show_skew           = false;
+f32               bake_skew_preview_scale  = 0.35f;
+f32               bake_paint_value         = 1.0f;
+
+static slot_layer_t *bake_skew_layer   = NULL;
+static slot_layer_t *bake_offset_layer = NULL;
+
+static i32 bake_cached_as_group_idx = -1;
+static u64 bake_cached_hp_hash      = 0;
+
+static void bake_invalidate_tlas(void) {
+	if (bake_cached_as_group_idx != -1 || bake_cached_hp_hash != 0) {
+		_gpu_raytrace_as_init();
+		_gpu_raytrace_as_build();
+		bake_cached_as_group_idx = -1;
+		bake_cached_hp_hash      = 0;
+	}
+}
+
+static void bake_groups_clear_geo_cache(void);
+static void bake_groups_destroy_control_layers(void);
 
 void bake_groups_init(void) {
 	if (bake_groups == NULL) {
@@ -29,12 +53,6 @@ static void bake_group_destroy(bake_group_t *g) {
 		array_free(g->hp_uids);
 		free(g->hp_uids);
 	}
-	if (g->skew_map != NULL) {
-		gpu_delete_texture(g->skew_map);
-	}
-	if (g->offset_map != NULL) {
-		gpu_delete_texture(g->offset_map);
-	}
 	free(g);
 }
 
@@ -42,6 +60,9 @@ static void bake_groups_clear_previews(void);
 
 void bake_groups_clear(void) {
 	bake_groups_clear_previews();
+	bake_groups_clear_geo_cache();
+	bake_groups_destroy_control_layers();
+	bake_invalidate_tlas();
 	if (bake_groups == NULL) {
 		return;
 	}
@@ -50,6 +71,7 @@ void bake_groups_clear(void) {
 	}
 	bake_groups->length = 0;
 	bake_group_active   = -1;
+	bake_paint_mode     = BAKE_PAINT_NORMAL;
 }
 
 bake_group_t *bake_groups_add(const char *name) {
@@ -72,6 +94,7 @@ void bake_groups_remove(i32 index) {
 	if (bake_groups == NULL || index < 0 || index >= bake_groups->length) {
 		return;
 	}
+	bake_invalidate_tlas();
 	bake_group_destroy(bake_groups->buffer[index]);
 	array_splice(bake_groups, index, 1);
 	if (bake_groups->length == 0) {
@@ -137,13 +160,85 @@ void bake_group_remove_lp(bake_group_t *g, i32 uid) {
 	}
 }
 
+static bool bake_is_uid_in_any_lp(i32 uid) {
+	if (bake_groups == NULL) {
+		return false;
+	}
+	for (i32 i = 0; i < bake_groups->length; ++i) {
+		bake_group_t *g = bake_groups->buffer[i];
+		if (i32_array_index_of(g->lp_uids, uid) >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool bake_is_uid_in_any_hp(i32 uid) {
+	if (bake_groups == NULL) {
+		return false;
+	}
+	for (i32 i = 0; i < bake_groups->length; ++i) {
+		bake_group_t *g = bake_groups->buffer[i];
+		if (i32_array_index_of(g->hp_uids, uid) >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void bake_sync_hp_visibility(void) {
+	if (bake_groups == NULL || g_project == NULL || g_project->_ == NULL || g_project->_->paint_objects == NULL) {
+		return;
+	}
+	bool changed = false;
+	for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
+		mesh_object_t *po = g_project->_->paint_objects->buffer[i];
+		if (!bake_groups_is_valid_mesh(po)) {
+			continue;
+		}
+		i32 uid = po->base->uid;
+		if (bake_is_uid_in_any_hp(uid) && !bake_is_uid_in_any_lp(uid) && po->base->visible) {
+			po->base->visible = false;
+			changed           = true;
+		}
+	}
+	if (!changed) {
+		return;
+	}
+	if (g_context->paint_object != NULL && !g_context->paint_object->base->visible) {
+		for (i32 i = 0; i < g_project->_->paint_objects->length; ++i) {
+			mesh_object_t *po = g_project->_->paint_objects->buffer[i];
+			if (bake_groups_is_valid_mesh(po) && po->base->visible) {
+				context_select_paint_object(po);
+				break;
+			}
+		}
+	}
+	gpu_texture_t *saved_cur = _draw_current;
+	bool           in_use    = gpu_in_use;
+	if (in_use) {
+		draw_end();
+	}
+	ops_mesh_visibility_changed();
+	if (in_use) {
+		draw_begin(saved_cur, false, 0);
+	}
+	ui_dock_redraw(TAB_AREA_SIDEBAR0);
+}
+
 bool bake_group_add_hp(bake_group_t *g, i32 uid) {
-	return g != NULL && bake_group_add_uid(g->hp_uids, uid);
+	if (g != NULL && bake_group_add_uid(g->hp_uids, uid)) {
+		bake_invalidate_tlas();
+		bake_sync_hp_visibility();
+		return true;
+	}
+	return false;
 }
 
 void bake_group_remove_hp(bake_group_t *g, i32 uid) {
 	if (g != NULL) {
 		i32_array_remove(g->hp_uids, uid);
+		bake_invalidate_tlas();
 	}
 }
 
@@ -257,10 +352,12 @@ void bake_groups_auto_group(void) {
 		}
 	}
 
+	bake_sync_hp_visibility();
 	console_info(string("Auto-Group: %d LP, %d HP matched into %d groups", matched_lp, matched_hp, bake_groups->length));
 }
 
 static bool bake_pending           = false;
+static bool bake_pending_quick     = false;
 static i32  bake_pending_group_idx = -2; // -2 = all enabled groups, >=0 = single group
 
 static gpu_pipeline_t *bake_get_blend_pipe(gpu_texture_format_t fmt) {
@@ -302,6 +399,653 @@ static void bake_copy_full(gpu_texture_t *dst, gpu_texture_t *src) {
 	draw_scaled_image(src, 0, 0, dst->width, dst->height);
 	draw_set_pipeline(NULL);
 	draw_end();
+}
+
+typedef struct bake_mesh_geo {
+	mesh_data_t  *md;
+	i32           vert_count;
+	i32           idx_count;
+	f32           scale_pos;
+	f32           world_cell;
+	gpu_buffer_t *averaged_vb;
+	gpu_buffer_t *flat_vb;
+	gpu_buffer_t *flat_ib;
+	gpu_buffer_t *cage_vb;
+	gpu_buffer_t *skew_needles_vb;
+	gpu_buffer_t *skew_needles_ib;
+} bake_mesh_geo_t;
+
+static bake_mesh_geo_t *bake_geo_cache     = NULL;
+static i32              bake_geo_cache_len = 0;
+static i32              bake_geo_cache_cap = 0;
+
+static void bake_geo_free_entry(bake_mesh_geo_t *e) {
+	if (e->averaged_vb != NULL) {
+		gpu_buffer_destroy(e->averaged_vb);
+		e->averaged_vb = NULL;
+	}
+	if (e->flat_vb != NULL) {
+		gpu_buffer_destroy(e->flat_vb);
+		e->flat_vb = NULL;
+	}
+	if (e->flat_ib != NULL) {
+		gpu_buffer_destroy(e->flat_ib);
+		e->flat_ib = NULL;
+	}
+	if (e->cage_vb != NULL) {
+		gpu_buffer_destroy(e->cage_vb);
+		e->cage_vb = NULL;
+	}
+	if (e->skew_needles_vb != NULL) {
+		gpu_buffer_destroy(e->skew_needles_vb);
+		e->skew_needles_vb = NULL;
+	}
+	if (e->skew_needles_ib != NULL) {
+		gpu_buffer_destroy(e->skew_needles_ib);
+		e->skew_needles_ib = NULL;
+	}
+}
+
+static void bake_groups_clear_geo_cache(void) {
+	for (i32 i = 0; i < bake_geo_cache_len; ++i) {
+		bake_geo_free_entry(&bake_geo_cache[i]);
+	}
+	free(bake_geo_cache);
+	bake_geo_cache     = NULL;
+	bake_geo_cache_len = 0;
+	bake_geo_cache_cap = 0;
+}
+
+static gpu_vertex_structure_t bake_fixed_gbuffer_vs(void) {
+	gpu_vertex_structure_t vs = {0};
+	gpu_vertex_structure_add(&vs, "pos", GPU_VERTEX_DATA_I16_4X_NORM);
+	gpu_vertex_structure_add(&vs, "nor", GPU_VERTEX_DATA_I16_2X_NORM);
+	gpu_vertex_structure_add(&vs, "tex", GPU_VERTEX_DATA_I16_2X_NORM);
+	return vs;
+}
+
+static i16 bake_f32_to_s16(f32 v) {
+	f32 c = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
+	i32 r = (i32)roundf(c * 32767.0f);
+	if (r < -32767) r = -32767;
+	if (r > 32767) r = 32767;
+	return (i16)r;
+}
+
+typedef struct bake_pos_hash_slot {
+	u64 key;
+	f32 nx;
+	f32 ny;
+	f32 nz;
+	u8  used;
+} bake_pos_hash_slot_t;
+
+static inline u64 bake_pos_key(i16 x, i16 y, i16 z) {
+	return ((u64)(u16)x << 32) | ((u64)(u16)y << 16) | (u64)(u16)z;
+}
+
+static inline u32 bake_hash_u64(u64 k) {
+	k ^= k >> 33;
+	k *= 0xff51afd7ed558ccdULL;
+	k ^= k >> 33;
+	k *= 0xc4ceb9fe1a85ec53ULL;
+	k ^= k >> 33;
+	return (u32)k;
+}
+
+static bake_pos_hash_slot_t *bake_hash_find_or_insert(bake_pos_hash_slot_t *tbl, u32 mask, u64 key) {
+	u32 idx = bake_hash_u64(key) & mask;
+	while (tbl[idx].used && tbl[idx].key != key) {
+		idx = (idx + 1) & mask;
+	}
+	if (!tbl[idx].used) {
+		tbl[idx].key  = key;
+		tbl[idx].nx   = 0.0f;
+		tbl[idx].ny   = 0.0f;
+		tbl[idx].nz   = 0.0f;
+		tbl[idx].used = 1;
+	}
+	return &tbl[idx];
+}
+
+static f32 bake_compute_scene_lp_diag(void) {
+	if (bake_groups == NULL || bake_groups->length == 0) {
+		return 2.0f;
+	}
+	f32  wmin_x = 1e9f, wmin_y = 1e9f, wmin_z = 1e9f;
+	f32  wmax_x = -1e9f, wmax_y = -1e9f, wmax_z = -1e9f;
+	bool any = false;
+	for (i32 gi = 0; gi < bake_groups->length; ++gi) {
+		bake_group_t *g = bake_groups->buffer[gi];
+		if (!g->enabled) {
+			continue;
+		}
+		for (i32 li = 0; li < g->lp_uids->length; ++li) {
+			mesh_object_t *lp = bake_groups_find_mesh(g->lp_uids->buffer[li]);
+			if (!bake_groups_is_valid_mesh(lp)) {
+				continue;
+			}
+			vertex_array_t *pva = mesh_data_get_vertex_array(lp->data, "pos");
+			if (pva == NULL || pva->values->length < 4) {
+				continue;
+			}
+			lp->base->transform->scale_world = lp->data->scale_pos;
+			transform_build_matrix(lp->base->transform);
+			const f32 *m  = lp->base->transform->world_unpack.m;
+			const i16 *pb = pva->values->buffer;
+			i32        nv = pva->values->length / 4;
+			i16        lx0 = 32767, ly0 = 32767, lz0 = 32767;
+			i16        lx1 = -32767, ly1 = -32767, lz1 = -32767;
+			for (i32 v = 0; v < nv; ++v) {
+				i16 x = pb[v * 4 + 0], y = pb[v * 4 + 1], z = pb[v * 4 + 2];
+				if (x < lx0) lx0 = x;
+				if (y < ly0) ly0 = y;
+				if (z < lz0) lz0 = z;
+				if (x > lx1) lx1 = x;
+				if (y > ly1) ly1 = y;
+				if (z > lz1) lz1 = z;
+			}
+			f32 xs[2] = {lx0 / 32767.0f, lx1 / 32767.0f};
+			f32 ys[2] = {ly0 / 32767.0f, ly1 / 32767.0f};
+			f32 zs[2] = {lz0 / 32767.0f, lz1 / 32767.0f};
+			for (i32 c = 0; c < 8; ++c) {
+				f32 x  = xs[c & 1], y = ys[(c >> 1) & 1], z = zs[(c >> 2) & 1];
+				f32 wx = m[0] * x + m[4] * y + m[8] * z + m[12];
+				f32 wy = m[1] * x + m[5] * y + m[9] * z + m[13];
+				f32 wz = m[2] * x + m[6] * y + m[10] * z + m[14];
+				if (wx < wmin_x) wmin_x = wx;
+				if (wy < wmin_y) wmin_y = wy;
+				if (wz < wmin_z) wmin_z = wz;
+				if (wx > wmax_x) wmax_x = wx;
+				if (wy > wmax_y) wmax_y = wy;
+				if (wz > wmax_z) wmax_z = wz;
+			}
+			any = true;
+		}
+	}
+	if (!any) {
+		return 2.0f;
+	}
+	f32 dx = wmax_x - wmin_x, dy = wmax_y - wmin_y, dz = wmax_z - wmin_z;
+	return fmaxf(sqrtf(dx * dx + dy * dy + dz * dz), 0.05f);
+}
+
+static f32 bake_mesh_world_scale(mesh_object_t *po) {
+	po->base->transform->scale_world = po->data->scale_pos;
+	transform_build_matrix(po->base->transform);
+	const f32 *m  = po->base->transform->world_unpack.m;
+	f32        sx = sqrtf(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+	f32        sy = sqrtf(m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+	f32        sz = sqrtf(m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+	f32        s  = sx > sy ? (sx > sz ? sx : sz) : (sy > sz ? sy : sz);
+	return fmaxf(s, 1e-5f);
+}
+
+static void bake_build_geo_buffers(bake_mesh_geo_t *e, mesh_object_t *po, bool build_cage, bool build_needles, f32 world_cell) {
+	mesh_data_t    *md     = po->data;
+	vertex_array_t *pos_va = mesh_data_get_vertex_array(md, "pos");
+	vertex_array_t *nor_va = mesh_data_get_vertex_array(md, "nor");
+	vertex_array_t *tex_va = mesh_data_get_vertex_array(md, "tex");
+	if (pos_va == NULL || nor_va == NULL || md->index_array == NULL || md->index_array->length < 3) {
+		return;
+	}
+	i32        num_verts = pos_va->values->length / 4;
+	i32        idx_count = md->index_array->length;
+	i32        tri_count = idx_count / 3;
+	const i16 *pos_buf   = pos_va->values->buffer;
+	const i16 *nor_buf   = nor_va->values->buffer;
+	const i16 *tex_buf   = tex_va != NULL ? tex_va->values->buffer : NULL;
+	const u32 *ind_buf   = md->index_array->buffer;
+	if (num_verts <= 0 || tri_count <= 0) {
+		return;
+	}
+
+	// Build welded angle-weighted normal hash table keyed by exact quantized i16 (px, py, pz)
+	u32 tbl_size = 16;
+	while (tbl_size < (u32)num_verts * 2) {
+		tbl_size <<= 1;
+	}
+	u32                   mask = tbl_size - 1;
+	bake_pos_hash_slot_t *tbl  = calloc(tbl_size, sizeof(bake_pos_hash_slot_t));
+
+	f32 *tri_fn = malloc((size_t)tri_count * 3 * sizeof(f32));
+	for (i32 t = 0; t < tri_count; ++t) {
+		u32 i0 = ind_buf[t * 3 + 0];
+		u32 i1 = ind_buf[t * 3 + 1];
+		u32 i2 = ind_buf[t * 3 + 2];
+		if ((i32)i0 >= num_verts || (i32)i1 >= num_verts || (i32)i2 >= num_verts) {
+			tri_fn[t * 3 + 0] = 0.0f;
+			tri_fn[t * 3 + 1] = 0.0f;
+			tri_fn[t * 3 + 2] = 1.0f;
+			continue;
+		}
+		f32 p0x = pos_buf[i0 * 4 + 0] / 32767.0f;
+		f32 p0y = pos_buf[i0 * 4 + 1] / 32767.0f;
+		f32 p0z = pos_buf[i0 * 4 + 2] / 32767.0f;
+		f32 p1x = pos_buf[i1 * 4 + 0] / 32767.0f;
+		f32 p1y = pos_buf[i1 * 4 + 1] / 32767.0f;
+		f32 p1z = pos_buf[i1 * 4 + 2] / 32767.0f;
+		f32 p2x = pos_buf[i2 * 4 + 0] / 32767.0f;
+		f32 p2y = pos_buf[i2 * 4 + 1] / 32767.0f;
+		f32 p2z = pos_buf[i2 * 4 + 2] / 32767.0f;
+
+		f32 e10x = p1x - p0x, e10y = p1y - p0y, e10z = p1z - p0z;
+		f32 e20x = p2x - p0x, e20y = p2y - p0y, e20z = p2z - p0z;
+		f32 e21x = p2x - p1x, e21y = p2y - p1y, e21z = p2z - p1z;
+
+		f32 fnx = e10y * e20z - e10z * e20y;
+		f32 fny = e10z * e20x - e10x * e20z;
+		f32 fnz = e10x * e20y - e10y * e20x;
+		f32 fl  = sqrtf(fnx * fnx + fny * fny + fnz * fnz);
+		if (fl > 1e-10f) {
+			fnx /= fl;
+			fny /= fl;
+			fnz /= fl;
+			tri_fn[t * 3 + 0] = fnx;
+			tri_fn[t * 3 + 1] = fny;
+			tri_fn[t * 3 + 2] = fnz;
+
+			f32 l10 = sqrtf(e10x * e10x + e10y * e10y + e10z * e10z);
+			f32 l20 = sqrtf(e20x * e20x + e20y * e20y + e20z * e20z);
+			f32 l21 = sqrtf(e21x * e21x + e21y * e21y + e21z * e21z);
+
+			f32 a0 = 1.0f, a1 = 1.0f, a2 = 1.0f;
+			if (l10 > 1e-8f && l20 > 1e-8f) {
+				f32 d = (e10x * e20x + e10y * e20y + e10z * e20z) / (l10 * l20);
+				a0    = acosf(d < -1.0f ? -1.0f : (d > 1.0f ? 1.0f : d));
+			}
+			if (l10 > 1e-8f && l21 > 1e-8f) {
+				f32 d = (-e10x * e21x - e10y * e21y - e10z * e21z) / (l10 * l21);
+				a1    = acosf(d < -1.0f ? -1.0f : (d > 1.0f ? 1.0f : d));
+			}
+			if (l20 > 1e-8f && l21 > 1e-8f) {
+				f32 d = (e20x * e21x + e20y * e21y + e20z * e21z) / (l20 * l21);
+				a2    = acosf(d < -1.0f ? -1.0f : (d > 1.0f ? 1.0f : d));
+			}
+
+			u32 ids[3] = {i0, i1, i2};
+			f32 ang[3] = {a0, a1, a2};
+			for (i32 k = 0; k < 3; ++k) {
+				u32                   vi = ids[k];
+				u64                   kv = bake_pos_key(pos_buf[vi * 4 + 0], pos_buf[vi * 4 + 1], pos_buf[vi * 4 + 2]);
+				bake_pos_hash_slot_t *sl = bake_hash_find_or_insert(tbl, mask, kv);
+				sl->nx += fnx * ang[k];
+				sl->ny += fny * ang[k];
+				sl->nz += fnz * ang[k];
+			}
+		}
+		else {
+			f32 nx = nor_buf[i0 * 2 + 0] / 32767.0f;
+			f32 ny = nor_buf[i0 * 2 + 1] / 32767.0f;
+			f32 nz = pos_buf[i0 * 4 + 3] / 32767.0f;
+			f32 nl = sqrtf(nx * nx + ny * ny + nz * nz);
+			if (nl > 1e-6f) {
+				nx /= nl;
+				ny /= nl;
+				nz /= nl;
+			}
+			else {
+				nx = 0.0f;
+				ny = 0.0f;
+				nz = 1.0f;
+			}
+			tri_fn[t * 3 + 0] = nx;
+			tri_fn[t * 3 + 1] = ny;
+			tri_fn[t * 3 + 2] = nz;
+		}
+	}
+
+	gpu_vertex_structure_t vs = bake_fixed_gbuffer_vs();
+	f32 *avg_v_nor            = (build_needles || build_cage) ? malloc((size_t)num_verts * 3 * sizeof(f32)) : NULL;
+
+	if (e->averaged_vb == NULL) {
+		e->averaged_vb = gpu_create_vertex_buffer((uint32_t)num_verts, &vs);
+		i16 *dst       = (i16 *)gpu_vertex_buffer_lock(e->averaged_vb);
+		for (i32 v = 0; v < num_verts; ++v) {
+			i16 px = pos_buf[v * 4 + 0];
+			i16 py = pos_buf[v * 4 + 1];
+			i16 pz = pos_buf[v * 4 + 2];
+			bake_pos_hash_slot_t *sl = bake_hash_find_or_insert(tbl, mask, bake_pos_key(px, py, pz));
+			f32 nx = sl->nx, ny = sl->ny, nz = sl->nz;
+			f32 nl = sqrtf(nx * nx + ny * ny + nz * nz);
+			if (nl > 1e-6f) {
+				nx /= nl;
+				ny /= nl;
+				nz /= nl;
+			}
+			else {
+				nx = nor_buf[v * 2 + 0] / 32767.0f;
+				ny = nor_buf[v * 2 + 1] / 32767.0f;
+				nz = pos_buf[v * 4 + 3] / 32767.0f;
+				nl = sqrtf(nx * nx + ny * ny + nz * nz);
+				if (nl > 1e-6f) {
+					nx /= nl;
+					ny /= nl;
+					nz /= nl;
+				}
+				else {
+					nx = 0.0f;
+					ny = 0.0f;
+					nz = 1.0f;
+				}
+			}
+			if (avg_v_nor != NULL) {
+				avg_v_nor[v * 3 + 0] = nx;
+				avg_v_nor[v * 3 + 1] = ny;
+				avg_v_nor[v * 3 + 2] = nz;
+			}
+			dst[v * 8 + 0] = px;
+			dst[v * 8 + 1] = py;
+			dst[v * 8 + 2] = pz;
+			dst[v * 8 + 3] = bake_f32_to_s16(nz);
+			dst[v * 8 + 4] = bake_f32_to_s16(nx);
+			dst[v * 8 + 5] = bake_f32_to_s16(ny);
+			dst[v * 8 + 6] = tex_buf != NULL ? tex_buf[v * 2 + 0] : 0;
+			dst[v * 8 + 7] = tex_buf != NULL ? tex_buf[v * 2 + 1] : 0;
+		}
+		gpu_vertex_buffer_unlock(e->averaged_vb);
+	}
+	else if (avg_v_nor != NULL) {
+		for (i32 v = 0; v < num_verts; ++v) {
+			bake_pos_hash_slot_t *sl = bake_hash_find_or_insert(tbl, mask, bake_pos_key(pos_buf[v * 4 + 0], pos_buf[v * 4 + 1], pos_buf[v * 4 + 2]));
+			f32 nx = sl->nx, ny = sl->ny, nz = sl->nz;
+			f32 nl = sqrtf(nx * nx + ny * ny + nz * nz);
+			if (nl > 1e-6f) {
+				nx /= nl;
+				ny /= nl;
+				nz /= nl;
+			}
+			else {
+				nx = nor_buf[v * 2 + 0] / 32767.0f;
+				ny = nor_buf[v * 2 + 1] / 32767.0f;
+				nz = pos_buf[v * 4 + 3] / 32767.0f;
+			}
+			avg_v_nor[v * 3 + 0] = nx;
+			avg_v_nor[v * 3 + 1] = ny;
+			avg_v_nor[v * 3 + 2] = nz;
+		}
+	}
+
+	if (e->flat_vb == NULL) {
+		e->flat_vb   = gpu_create_vertex_buffer((uint32_t)(tri_count * 3), &vs);
+		i16 *fdst    = (i16 *)gpu_vertex_buffer_lock(e->flat_vb);
+		for (i32 t = 0; t < tri_count; ++t) {
+			i16 fnx = bake_f32_to_s16(tri_fn[t * 3 + 0]);
+			i16 fny = bake_f32_to_s16(tri_fn[t * 3 + 1]);
+			i16 fnz = bake_f32_to_s16(tri_fn[t * 3 + 2]);
+			for (i32 k = 0; k < 3; ++k) {
+				u32  vi = ind_buf[t * 3 + k];
+				i32  dv = (t * 3 + k) * 8;
+				if ((i32)vi < num_verts) {
+					fdst[dv + 0] = pos_buf[vi * 4 + 0];
+					fdst[dv + 1] = pos_buf[vi * 4 + 1];
+					fdst[dv + 2] = pos_buf[vi * 4 + 2];
+					fdst[dv + 3] = fnz;
+					fdst[dv + 4] = fnx;
+					fdst[dv + 5] = fny;
+					fdst[dv + 6] = tex_buf != NULL ? tex_buf[vi * 2 + 0] : 0;
+					fdst[dv + 7] = tex_buf != NULL ? tex_buf[vi * 2 + 1] : 0;
+				}
+			}
+		}
+		gpu_vertex_buffer_unlock(e->flat_vb);
+
+		e->flat_ib = gpu_create_index_buffer((uint32_t)(tri_count * 3));
+		u32 *idst  = gpu_index_buffer_lock(e->flat_ib);
+		for (i32 i = 0; i < tri_count * 3; ++i) {
+			idst[i] = (u32)i;
+		}
+		gpu_index_buffer_unlock(e->flat_ib);
+	}
+
+	if (build_cage && e->cage_vb == NULL) {
+		e->cage_vb = gpu_create_vertex_buffer((uint32_t)(tri_count * 3), &vs);
+		i16 *cdst  = (i16 *)gpu_vertex_buffer_lock(e->cage_vb);
+		for (i32 t = 0; t < tri_count; ++t) {
+			for (i32 k = 0; k < 3; ++k) {
+				u32 vi = ind_buf[t * 3 + k];
+				i32 dv = (t * 3 + k) * 8;
+				if ((i32)vi < num_verts) {
+					cdst[dv + 0] = pos_buf[vi * 4 + 0];
+					cdst[dv + 1] = pos_buf[vi * 4 + 1];
+					cdst[dv + 2] = pos_buf[vi * 4 + 2];
+					cdst[dv + 3] = bake_f32_to_s16(avg_v_nor[vi * 3 + 2]);
+					cdst[dv + 4] = bake_f32_to_s16(avg_v_nor[vi * 3 + 0]);
+					cdst[dv + 5] = bake_f32_to_s16(avg_v_nor[vi * 3 + 1]);
+					cdst[dv + 6] = tex_buf != NULL ? tex_buf[vi * 2 + 0] : 0;
+					cdst[dv + 7] = tex_buf != NULL ? tex_buf[vi * 2 + 1] : 0;
+				}
+			}
+		}
+		gpu_vertex_buffer_unlock(e->cage_vb);
+	}
+
+	if (build_needles && e->skew_needles_vb == NULL) {
+		f32 min_x = 1e9f, min_y = 1e9f, min_z = 1e9f;
+		for (i32 v = 0; v < num_verts; ++v) {
+			f32 vx = pos_buf[v * 4 + 0] / 32767.0f;
+			f32 vy = pos_buf[v * 4 + 1] / 32767.0f;
+			f32 vz = pos_buf[v * 4 + 2] / 32767.0f;
+			if (vx < min_x) min_x = vx;
+			if (vy < min_y) min_y = vy;
+			if (vz < min_z) min_z = vz;
+		}
+		f32 w_scale    = bake_mesh_world_scale(po);
+		f32 local_cell = fmaxf(world_cell / w_scale, 1e-5f);
+		e->world_cell  = world_cell;
+
+		i32                   max_needles = 48000;
+		u32                   ctbl_size   = 262144;
+		u32                   cmask       = ctbl_size - 1;
+		bake_pos_hash_slot_t *ctbl        = calloc(ctbl_size, sizeof(bake_pos_hash_slot_t));
+		f32                  *tmp_samples = malloc((size_t)max_needles * 11 * sizeof(f32));
+		i32                   out_i       = 0;
+
+		const f32 sides[4] = {-1.0f, 1.0f, 1.0f, -1.0f};
+		const f32 tips[4]  = {0.0f, 0.0f, 1.0f, 1.0f};
+
+		for (i32 t = 0; t < tri_count && out_i < max_needles; ++t) {
+			u32 i0 = ind_buf[t * 3 + 0];
+			u32 i1 = ind_buf[t * 3 + 1];
+			u32 i2 = ind_buf[t * 3 + 2];
+			if ((i32)i0 >= num_verts || (i32)i1 >= num_verts || (i32)i2 >= num_verts) {
+				continue;
+			}
+			f32 p0x = pos_buf[i0 * 4 + 0] / 32767.0f, p0y = pos_buf[i0 * 4 + 1] / 32767.0f, p0z = pos_buf[i0 * 4 + 2] / 32767.0f;
+			f32 p1x = pos_buf[i1 * 4 + 0] / 32767.0f, p1y = pos_buf[i1 * 4 + 1] / 32767.0f, p1z = pos_buf[i1 * 4 + 2] / 32767.0f;
+			f32 p2x = pos_buf[i2 * 4 + 0] / 32767.0f, p2y = pos_buf[i2 * 4 + 1] / 32767.0f, p2z = pos_buf[i2 * 4 + 2] / 32767.0f;
+
+			f32 e01    = (p1x - p0x) * (p1x - p0x) + (p1y - p0y) * (p1y - p0y) + (p1z - p0z) * (p1z - p0z);
+			f32 e12    = (p2x - p1x) * (p2x - p1x) + (p2y - p1y) * (p2y - p1y) + (p2z - p1z) * (p2z - p1z);
+			f32 e20    = (p0x - p2x) * (p0x - p2x) + (p0y - p2y) * (p0y - p2y) + (p0z - p2z) * (p0z - p2z);
+			f32 max_e2 = e01 > e12 ? (e01 > e20 ? e01 : e20) : (e12 > e20 ? e12 : e20);
+			i32 steps  = (i32)ceilf(sqrtf(max_e2) / local_cell);
+			if (steps < 1) steps = 1;
+			if (steps > 16) steps = 16;
+
+			f32 fnx = tri_fn[t * 3 + 0], fny = tri_fn[t * 3 + 1], fnz = tri_fn[t * 3 + 2];
+			f32 u0  = tex_buf != NULL ? tex_buf[i0 * 2 + 0] / 32767.0f : 0.0f;
+			f32 v0  = tex_buf != NULL ? tex_buf[i0 * 2 + 1] / 32767.0f : 0.0f;
+			f32 u1  = tex_buf != NULL ? tex_buf[i1 * 2 + 0] / 32767.0f : 0.0f;
+			f32 v1  = tex_buf != NULL ? tex_buf[i1 * 2 + 1] / 32767.0f : 0.0f;
+			f32 u2  = tex_buf != NULL ? tex_buf[i2 * 2 + 0] / 32767.0f : 0.0f;
+			f32 v2  = tex_buf != NULL ? tex_buf[i2 * 2 + 1] / 32767.0f : 0.0f;
+
+			for (i32 a = 0; a < steps && out_i < max_needles; ++a) {
+				for (i32 b = 0; b < steps - a && out_i < max_needles; ++b) {
+					f32 w0 = (a + 0.3333f) / (f32)steps;
+					f32 w1 = (b + 0.3333f) / (f32)steps;
+					f32 w2 = 1.0f - w0 - w1;
+					f32 cx = p0x * w0 + p1x * w1 + p2x * w2;
+					f32 cy = p0y * w0 + p1y * w1 + p2y * w2;
+					f32 cz = p0z * w0 + p1z * w1 + p2z * w2;
+
+					i32 gx = (i32)floorf((cx - min_x) / local_cell);
+					i32 gy = (i32)floorf((cy - min_y) / local_cell);
+					i32 gz = (i32)floorf((cz - min_z) / local_cell);
+					u64 ck = ((u64)(u32)(gx & 0xFFFFF) << 40) | ((u64)(u32)(gy & 0xFFFFF) << 20) | (u64)(u32)(gz & 0xFFFFF);
+					u32 idx = bake_hash_u64(ck) & cmask;
+					while (ctbl[idx].used && ctbl[idx].key != ck) {
+						idx = (idx + 1) & cmask;
+					}
+					if (ctbl[idx].used) {
+						continue;
+					}
+					ctbl[idx].key  = ck;
+					ctbl[idx].used = 1;
+
+					f32 anx = avg_v_nor[i0 * 3 + 0] * w0 + avg_v_nor[i1 * 3 + 0] * w1 + avg_v_nor[i2 * 3 + 0] * w2;
+					f32 any = avg_v_nor[i0 * 3 + 1] * w0 + avg_v_nor[i1 * 3 + 1] * w1 + avg_v_nor[i2 * 3 + 1] * w2;
+					f32 anz = avg_v_nor[i0 * 3 + 2] * w0 + avg_v_nor[i1 * 3 + 2] * w1 + avg_v_nor[i2 * 3 + 2] * w2;
+					f32 al  = sqrtf(anx * anx + any * any + anz * anz);
+					if (al > 1e-6f) {
+						anx /= al;
+						any /= al;
+						anz /= al;
+					}
+					else {
+						anx = fnx;
+						any = fny;
+						anz = fnz;
+					}
+					f32 u = u0 * w0 + u1 * w1 + u2 * w2;
+					f32 v = v0 * w0 + v1 * w1 + v2 * w2;
+
+					i32 so             = out_i * 11;
+					tmp_samples[so + 0]  = cx;
+					tmp_samples[so + 1]  = cy;
+					tmp_samples[so + 2]  = cz;
+					tmp_samples[so + 3]  = anx;
+					tmp_samples[so + 4]  = any;
+					tmp_samples[so + 5]  = anz;
+					tmp_samples[so + 6]  = fnx;
+					tmp_samples[so + 7]  = fny;
+					tmp_samples[so + 8]  = fnz;
+					tmp_samples[so + 9]  = u;
+					tmp_samples[so + 10] = v;
+					out_i++;
+				}
+			}
+		}
+		free(ctbl);
+
+		if (out_i > 0) {
+			gpu_vertex_structure_t nvs = {0};
+			gpu_vertex_structure_add(&nvs, "pos", GPU_VERTEX_DATA_F32_4X);
+			gpu_vertex_structure_add(&nvs, "anor", GPU_VERTEX_DATA_F32_4X);
+			gpu_vertex_structure_add(&nvs, "fnor", GPU_VERTEX_DATA_F32_4X);
+			gpu_vertex_structure_add(&nvs, "tex", GPU_VERTEX_DATA_F32_2X);
+			e->skew_needles_vb = gpu_create_vertex_buffer((uint32_t)(out_i * 4), &nvs);
+			e->skew_needles_ib = gpu_create_index_buffer((uint32_t)(out_i * 6));
+			f32 *nv            = (f32 *)gpu_vertex_buffer_lock(e->skew_needles_vb);
+			u32 *ni            = gpu_index_buffer_lock(e->skew_needles_ib);
+			for (i32 s = 0; s < out_i; ++s) {
+				i32 so = s * 11;
+				for (i32 k = 0; k < 4; ++k) {
+					i32 vo     = (s * 4 + k) * 14;
+					nv[vo + 0] = tmp_samples[so + 0];
+					nv[vo + 1] = tmp_samples[so + 1];
+					nv[vo + 2] = tmp_samples[so + 2];
+					nv[vo + 3] = sides[k];
+					nv[vo + 4] = tmp_samples[so + 3];
+					nv[vo + 5] = tmp_samples[so + 4];
+					nv[vo + 6] = tmp_samples[so + 5];
+					nv[vo + 7] = tips[k];
+					nv[vo + 8] = tmp_samples[so + 6];
+					nv[vo + 9] = tmp_samples[so + 7];
+					nv[vo + 10] = tmp_samples[so + 8];
+					nv[vo + 11] = 0.0f;
+					nv[vo + 12] = tmp_samples[so + 9];
+					nv[vo + 13] = tmp_samples[so + 10];
+				}
+				u32 vb_base   = (u32)(s * 4);
+				ni[s * 6 + 0] = vb_base + 0;
+				ni[s * 6 + 1] = vb_base + 1;
+				ni[s * 6 + 2] = vb_base + 2;
+				ni[s * 6 + 3] = vb_base + 0;
+				ni[s * 6 + 4] = vb_base + 2;
+				ni[s * 6 + 5] = vb_base + 3;
+			}
+			gpu_vertex_buffer_unlock(e->skew_needles_vb);
+			gpu_index_buffer_unlock(e->skew_needles_ib);
+		}
+		free(tmp_samples);
+	}
+
+	free(avg_v_nor);
+	free(tri_fn);
+	free(tbl);
+}
+
+static bake_mesh_geo_t *bake_get_mesh_geo(mesh_object_t *po, bool need_cage, bool need_needles, f32 world_cell) {
+	if (!bake_groups_is_valid_mesh(po)) {
+		return NULL;
+	}
+	mesh_data_t    *md         = po->data;
+	vertex_array_t *pos_va     = mesh_data_get_vertex_array(md, "pos");
+	i32             vert_count = pos_va != NULL ? pos_va->values->length / 4 : 0;
+	i32             idx_count  = md->index_array->length;
+	bake_mesh_geo_t *entry     = NULL;
+	for (i32 i = 0; i < bake_geo_cache_len; ++i) {
+		if (bake_geo_cache[i].md == md) {
+			entry = &bake_geo_cache[i];
+			break;
+		}
+	}
+	if (entry == NULL) {
+		if (bake_geo_cache_len >= bake_geo_cache_cap) {
+			i32 new_cap    = bake_geo_cache_cap == 0 ? 16 : bake_geo_cache_cap * 2;
+			bake_geo_cache = realloc(bake_geo_cache, (size_t)new_cap * sizeof(bake_mesh_geo_t));
+			bake_geo_cache_cap = new_cap;
+		}
+		entry = &bake_geo_cache[bake_geo_cache_len++];
+		memset(entry, 0, sizeof(bake_mesh_geo_t));
+		entry->md         = md;
+		entry->vert_count = vert_count;
+		entry->idx_count  = idx_count;
+		entry->scale_pos  = md->scale_pos;
+	}
+	else if (entry->vert_count != vert_count || entry->idx_count != idx_count || entry->scale_pos != md->scale_pos) {
+		bake_geo_free_entry(entry);
+		entry->vert_count = vert_count;
+		entry->idx_count  = idx_count;
+		entry->scale_pos  = md->scale_pos;
+	}
+
+	if (need_needles && entry->skew_needles_vb != NULL && fabsf(entry->world_cell - world_cell) > world_cell * 0.05f) {
+		gpu_buffer_destroy(entry->skew_needles_vb);
+		entry->skew_needles_vb = NULL;
+		if (entry->skew_needles_ib != NULL) {
+			gpu_buffer_destroy(entry->skew_needles_ib);
+			entry->skew_needles_ib = NULL;
+		}
+	}
+
+	if (entry->averaged_vb == NULL || entry->flat_vb == NULL || (need_cage && entry->cage_vb == NULL) ||
+	    (need_needles && entry->skew_needles_vb == NULL)) {
+		bake_build_geo_buffers(entry, po, need_cage, need_needles, world_cell);
+	}
+	return entry;
+}
+
+static gpu_pipeline_t *bake_gbuffer_get_fixed_pipe(void) {
+	static gpu_pipeline_t *pipe = NULL;
+	if (pipe != NULL) {
+		return pipe;
+	}
+	pipe                         = gpu_create_pipeline();
+	pipe->vertex_shader          = sys_get_shader("bake_gbuffer.vert");
+	pipe->fragment_shader        = sys_get_shader("bake_gbuffer.frag");
+	gpu_vertex_structure_t *vs   = calloc(1, sizeof(gpu_vertex_structure_t));
+	*vs                          = bake_fixed_gbuffer_vs();
+	pipe->input_layout           = vs;
+	pipe->color_attachment_count = 2;
+	pipe->color_attachment[0]    = GPU_TEXTURE_FORMAT_RGBA128;
+	pipe->color_attachment[1]    = GPU_TEXTURE_FORMAT_RGBA64;
+	pipe->cull_mode              = GPU_CULL_MODE_NONE;
+	pipe->depth_write            = false;
+	gpu_pipeline_compile(pipe);
+	return pipe;
 }
 
 static gpu_pipeline_t *bake_gbuffer_get_pipe(mesh_data_t *data) {
@@ -375,14 +1119,21 @@ static void bake_release_temp_targets(void) {
 	bake_release_rt("baketex0");
 	bake_release_rt("baketex1");
 	bake_release_rt("baketex2");
+	bake_release_rt("baketex_flat");
 	gpu_execute_and_wait();
 	gpu_cleanup();
 }
 
-static void bake_ensure_targets(i32 w, i32 h) {
+static void bake_ensure_targets(i32 w, i32 h, bool need_flat) {
 	bake_ensure_rt("baketex0", w, h, "RGBA128", GPU_TEXTURE_FORMAT_RGBA128);
 	bake_ensure_rt("baketex1", w, h, "RGBA64", GPU_TEXTURE_FORMAT_RGBA64);
 	bake_ensure_rt("baketex2", w, h, "RGBA64", GPU_TEXTURE_FORMAT_RGBA64);
+	if (need_flat) {
+		bake_ensure_rt("baketex_flat", w, h, "RGBA64", GPU_TEXTURE_FORMAT_RGBA64);
+	}
+	else {
+		bake_release_rt("baketex_flat");
+	}
 	if (render_path_raytrace_f32a == NULL) {
 		render_path_raytrace_f32a = f32_array_create(36);
 	}
@@ -453,9 +1204,11 @@ static bool bake_load_rt_shader(const char *base_name) {
 }
 
 static void bake_run_proj(gpu_texture_t *t0, gpu_texture_t *t1, gpu_texture_t *t2, gpu_texture_t *env, gpu_texture_t *sobol, gpu_texture_t *scramble,
-                          gpu_texture_t *rank, gpu_texture_t *dst, f32 mode, f32 off, f32 dist, f32 gi, f32 ao_str, f32 up_axis, f32 curv_str,
-                          f32 id_seed) {
-	gpu_raytrace_set_textures(t0, t1, t2, env, sobol, scramble, rank, NULL);
+                          gpu_texture_t *rank, gpu_texture_t *offset_tex, gpu_texture_t *dst, f32 mode, f32 off, f32 dist, f32 gi, f32 ao_str, f32 up_axis,
+                          f32 curv_str, f32 id_seed, f32 use_skew, f32 use_offset, f32 use_flat) {
+	gpu_texture_t *env_safe = env != NULL ? env : t0;
+	gpu_texture_t *off_safe = offset_tex != NULL ? offset_tex : env_safe;
+	gpu_raytrace_set_textures(t0, t1, t2, env_safe, sobol, scramble, rank, off_safe);
 	f32 *f = render_path_raytrace_f32a->buffer;
 	f[0]   = mode;
 	f[1]   = off;
@@ -465,14 +1218,23 @@ static void bake_run_proj(gpu_texture_t *t0, gpu_texture_t *t1, gpu_texture_t *t
 	f[5]   = up_axis;
 	f[6]   = curv_str;
 	f[7]   = id_seed;
+	f[8]   = use_skew;
+	f[9]   = use_offset;
+	f[10]  = use_flat;
+	f[11]  = 0.0f;
 	_gpu_raytrace_dispatch_rays(dst, render_path_raytrace_f32a);
 }
 
-static void bake_run_proj_accum(gpu_texture_t *t0, gpu_texture_t *t1, gpu_texture_t *env, gpu_texture_t *sobol, gpu_texture_t *scramble,
-                                gpu_texture_t *rank, gpu_texture_t *dst, f32 mode, f32 off, f32 dist, f32 ao_str, f32 up_axis) {
-	i32 frames = (dst->width >= 4096 || dst->height >= 4096) ? 4 : 6;
+static void bake_run_proj_accum(gpu_texture_t *t0, gpu_texture_t *t1, gpu_texture_t *tflat, gpu_texture_t *skew_tex, gpu_texture_t *offset_tex,
+                                gpu_texture_t *saved_envmap, gpu_texture_t *sobol, gpu_texture_t *scramble, gpu_texture_t *rank, gpu_texture_t *dst,
+                                f32 mode, f32 off, f32 dist, f32 ao_str, f32 up_axis) {
+	i32            frames   = (dst->width >= 8192 || dst->height >= 8192) ? 2 : ((dst->width >= 4096 || dst->height >= 4096) ? 4 : 6);
+	gpu_texture_t *env_bind = skew_tex != NULL ? skew_tex : saved_envmap;
+	f32            use_sk   = skew_tex != NULL ? 1.0f : 0.0f;
+	f32            use_of   = offset_tex != NULL ? 1.0f : 0.0f;
 	for (i32 frame = 0; frame < frames; ++frame) {
-		bake_run_proj(t0, t1, t1, env, sobol, scramble, rank, dst, mode, off, dist, (f32)frame, ao_str, up_axis, 1.25f, 0.0f);
+		bake_run_proj(t0, t1, tflat, env_bind, sobol, scramble, rank, offset_tex, dst, mode, off, dist, (f32)frame, ao_str, up_axis, 1.25f, 0.0f,
+		              use_sk, use_of, 1.0f);
 		gpu_execute_and_wait();
 	}
 }
@@ -482,21 +1244,46 @@ static void bake_denoise_group_layer(slot_layer_t *layer, gpu_texture_t *b0, gpu
 	bake_composite_masked(layer->texpaint, b2);
 	i32 passes = (b2->width >= 4096 || b2->height >= 4096) ? 2 : 1;
 	for (i32 p = 0; p < passes; ++p) {
-		bake_run_proj(b0, b1, layer->texpaint, env, sobol, scramble, rank, b2, 9.0f, 0.0f, 1.0f, 0.0f, 1.0f, is_normal_map ? 1.0f : 0.0f, 1.0f,
-		              0.0f);
+		bake_run_proj(b0, b1, layer->texpaint, env, sobol, scramble, rank, env, b2, 9.0f, 0.0f, 1.0f, 0.0f, 1.0f, is_normal_map ? 1.0f : 0.0f, 1.0f,
+		              0.0f, 0.0f, 0.0f, 0.0f);
 		gpu_execute_and_wait();
 		bake_composite_masked(layer->texpaint, b2);
 	}
 }
 
-static void bake_exec_group(bake_group_t *g, i32 gi, gpu_texture_t *saved_envmap, gpu_texture_t *sobol, gpu_texture_t *scramble, gpu_texture_t *rank,
-                            slot_layer_t *layer_nor, slot_layer_t *layer_ao, slot_layer_t *layer_curv, slot_layer_t *layer_height,
-                            slot_layer_t *layer_thick, slot_layer_t *layer_bent, slot_layer_t *layer_objid, slot_layer_t *layer_matid) {
-	render_target_t *baketex0 = any_map_get(render_path_render_targets, "baketex0");
-	render_target_t *baketex1 = any_map_get(render_path_render_targets, "baketex1");
-	render_target_t *baketex2 = any_map_get(render_path_render_targets, "baketex2");
+static u64 bake_compute_hp_hash(bake_group_t *g) {
+	u64 h = 14695981039346656037ULL;
+	for (i32 i = 0; i < g->hp_uids->length; ++i) {
+		mesh_object_t *hp = bake_groups_find_mesh(g->hp_uids->buffer[i]);
+		if (!bake_groups_is_valid_mesh(hp)) {
+			continue;
+		}
+		h ^= (u64)(u32)hp->base->uid;
+		h *= 1099511628211ULL;
+		h ^= (u64)(uintptr_t)hp->data->_->vertex_buffer;
+		h *= 1099511628211ULL;
+		h ^= (u64)(uintptr_t)hp->data->_->index_buffer;
+		h *= 1099511628211ULL;
+		h ^= (u64)hp->data->_->index_buffer->count;
+		h *= 1099511628211ULL;
+		const u32 *m = (const u32 *)hp->base->transform->world_unpack.m;
+		for (i32 j = 0; j < 16; ++j) {
+			h ^= (u64)m[j];
+			h *= 1099511628211ULL;
+		}
+	}
+	return h;
+}
 
-	// 1. Rasterize only this group's LP meshes into FP32 baketex0 (world pos) and baketex1 (world smooth normal)
+static void bake_exec_group(bake_group_t *g, i32 gi, u32 effective_mask, gpu_texture_t *saved_envmap, gpu_texture_t *sobol, gpu_texture_t *scramble,
+                            gpu_texture_t *rank, slot_layer_t *layer_nor, slot_layer_t *layer_ao, slot_layer_t *layer_curv, slot_layer_t *layer_height,
+                            slot_layer_t *layer_thick, slot_layer_t *layer_bent, slot_layer_t *layer_objid, slot_layer_t *layer_matid) {
+	render_target_t *baketex0     = any_map_get(render_path_render_targets, "baketex0");
+	render_target_t *baketex1     = any_map_get(render_path_render_targets, "baketex1");
+	render_target_t *baketex2     = any_map_get(render_path_render_targets, "baketex2");
+	render_target_t *baketex_flat = any_map_get(render_path_render_targets, "baketex_flat");
+
+	// 1. Rasterize only this group's LP meshes into baketex0 (wpos), baketex1 (averaged_normal), baketex_flat (flat_normal)
 	if (g_context->merged_object != NULL) {
 		g_context->merged_object->base->visible = false;
 	}
@@ -509,55 +1296,89 @@ static void bake_exec_group(bake_group_t *g, i32 gi, gpu_texture_t *saved_envmap
 	render_path_end();
 	render_path_set_target("baketex1", NULL, NULL, GPU_CLEAR_COLOR, 0x00000000, 0.0f);
 	render_path_end();
+	if (baketex_flat != NULL) {
+		render_path_set_target("baketex_flat", NULL, NULL, GPU_CLEAR_COLOR, 0x00000000, 0.0f);
+		render_path_end();
+	}
 
-	string_array_t *init_add = any_array_create_from_raw((void *[]){"baketex1"}, 1);
-	i32             drawn_lp = 0;
+	gpu_pipeline_t *fpipe     = bake_gbuffer_get_fixed_pipe();
+	string_array_t *init_add  = any_array_create_from_raw((void *[]){"baketex1"}, 1);
+	string_array_t *flat_add  = baketex_flat != NULL ? any_array_create_from_raw((void *[]){"baketex_flat"}, 1) : NULL;
+	i32             drawn_lp  = 0;
 	for (i32 i = 0; i < g->lp_uids->length; ++i) {
 		mesh_object_t *lp = bake_groups_find_mesh(g->lp_uids->buffer[i]);
 		if (!bake_groups_is_valid_mesh(lp)) {
 			continue;
 		}
-		gpu_pipeline_t *gpipe = bake_gbuffer_get_pipe(lp->data);
-		if (gpipe == NULL) {
+		bake_mesh_geo_t *geo = bake_get_mesh_geo(lp, false, false, 1.0f);
+		if (geo == NULL || geo->averaged_vb == NULL || geo->flat_vb == NULL || fpipe == NULL) {
 			continue;
 		}
 		lp->base->transform->scale_world = lp->data->scale_pos;
 		transform_build_matrix(lp->base->transform);
 		mat4_t nmat = mat4_transpose(mat4_inv(lp->base->transform->world));
 
+		// Pass A: averaged_normal -> baketex1 (closed cage across hard edges)
 		render_path_set_target("baketex0", init_add, NULL, GPU_CLEAR_NONE, 0, 0.0f);
-		gpu_set_pipeline(gpipe);
+		gpu_set_pipeline(fpipe);
 		gpu_set_mat4(0, lp->base->transform->world_unpack);
 		gpu_set_mat4(64, nmat);
-		gpu_set_vertex_buffer(lp->data->_->vertex_buffer);
+		gpu_set_vertex_buffer(geo->averaged_vb);
 		gpu_set_index_buffer(lp->data->_->index_buffer);
 		gpu_draw();
 		render_path_end();
+
+		// Pass B: flat_normal -> baketex_flat (only when skew_map exists)
+		if (flat_add != NULL) {
+			render_path_set_target("baketex0", flat_add, NULL, GPU_CLEAR_NONE, 0, 0.0f);
+			gpu_set_pipeline(fpipe);
+			gpu_set_mat4(0, lp->base->transform->world_unpack);
+			gpu_set_mat4(64, nmat);
+			gpu_set_vertex_buffer(geo->flat_vb);
+			gpu_set_index_buffer(geo->flat_ib);
+			gpu_draw();
+			render_path_end();
+		}
+
 		drawn_lp++;
 	}
 	array_free(init_add);
 	free(init_add);
+	if (flat_add != NULL) {
+		array_free(flat_add);
+		free(flat_add);
+	}
 	if (drawn_lp == 0) {
 		return;
 	}
 
-	// 2. Build isolated TLAS from this group's HP meshes
-	_gpu_raytrace_as_init();
-	i32 added_hp = 0;
+	// 2. Build (or reuse cached) isolated TLAS from this group's HP meshes
 	for (i32 i = 0; i < g->hp_uids->length; ++i) {
 		mesh_object_t *hp = bake_groups_find_mesh(g->hp_uids->buffer[i]);
-		if (!bake_groups_is_valid_mesh(hp)) {
-			continue;
+		if (bake_groups_is_valid_mesh(hp)) {
+			hp->base->transform->scale_world = hp->data->scale_pos;
+			transform_build_matrix(hp->base->transform);
 		}
-		hp->base->transform->scale_world = hp->data->scale_pos;
-		transform_build_matrix(hp->base->transform);
-		_gpu_raytrace_as_add(hp->data->_->vertex_buffer, hp->data->_->index_buffer, hp->base->transform->world_unpack, NULL);
-		added_hp++;
 	}
-	if (added_hp == 0) {
-		return;
+	u64 cur_hp_hash = bake_compute_hp_hash(g);
+	if (bake_cached_as_group_idx != gi || bake_cached_hp_hash != cur_hp_hash) {
+		_gpu_raytrace_as_init();
+		i32 added_hp = 0;
+		for (i32 i = 0; i < g->hp_uids->length; ++i) {
+			mesh_object_t *hp = bake_groups_find_mesh(g->hp_uids->buffer[i]);
+			if (!bake_groups_is_valid_mesh(hp)) {
+				continue;
+			}
+			_gpu_raytrace_as_add(hp->data->_->vertex_buffer, hp->data->_->index_buffer, hp->base->transform->world_unpack, NULL);
+			added_hp++;
+		}
+		if (added_hp == 0) {
+			return;
+		}
+		_gpu_raytrace_as_build();
+		bake_cached_as_group_idx = gi;
+		bake_cached_hp_hash      = cur_hp_hash;
 	}
-	_gpu_raytrace_as_build();
 
 	f32 ray_off  = g->use_custom_ray_params ? g->ray_offset : bake_global_ray_offset;
 	f32 ray_dist = g->use_custom_ray_params ? g->ray_distance : bake_global_ray_distance;
@@ -566,57 +1387,65 @@ static void bake_exec_group(bake_group_t *g, i32 gi, gpu_texture_t *saved_envmap
 		return;
 	}
 
-	// 3A. Maps using baketex0 + baketex1 (Height, IDs, HP-Projected AO/Bent/Thickness)
-	if ((bake_maps_mask & BAKE_MAP_HEIGHT) != 0 && layer_height != NULL) {
-		bake_run_proj(baketex0->_image, baketex1->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 1.0f, ray_off,
-		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f);
+	gpu_texture_t *skew_tex   = bake_groups_get_skew_map();
+	gpu_texture_t *offset_tex = bake_groups_get_offset_map();
+	gpu_texture_t *tflat      = baketex_flat != NULL ? baketex_flat->_image : baketex1->_image;
+	gpu_texture_t *env_skew   = skew_tex != NULL ? skew_tex : saved_envmap;
+	f32            use_skew   = (skew_tex != NULL && baketex_flat != NULL) ? 1.0f : 0.0f;
+	f32            use_offset = offset_tex != NULL ? 1.0f : 0.0f;
+	f32            use_flat   = baketex_flat != NULL ? 1.0f : 0.0f;
+
+	// 3A. Maps using baketex0 + baketex1 + baketex_flat + skew/offset maps
+	if ((effective_mask & BAKE_MAP_HEIGHT) != 0 && layer_height != NULL) {
+		bake_run_proj(baketex0->_image, baketex1->_image, tflat, env_skew, sobol, scramble, rank, offset_tex, baketex2->_image, 1.0f, ray_off,
+		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f, use_skew, use_offset, use_flat);
 		bake_composite_masked(layer_height->texpaint, baketex2->_image);
 	}
-	if ((bake_maps_mask & BAKE_MAP_OBJECTID) != 0 && layer_objid != NULL) {
-		bake_run_proj(baketex0->_image, baketex1->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 2.0f, ray_off,
-		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f);
+	if ((effective_mask & BAKE_MAP_OBJECTID) != 0 && layer_objid != NULL) {
+		bake_run_proj(baketex0->_image, baketex1->_image, tflat, env_skew, sobol, scramble, rank, offset_tex, baketex2->_image, 2.0f, ray_off,
+		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f, use_skew, use_offset, use_flat);
 		bake_composite_masked(layer_objid->texpaint, baketex2->_image);
 	}
-	if ((bake_maps_mask & BAKE_MAP_MATERIALID) != 0 && layer_matid != NULL) {
-		bake_run_proj(baketex0->_image, baketex1->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 2.0f, ray_off,
-		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 113.0f);
+	if ((effective_mask & BAKE_MAP_MATERIALID) != 0 && layer_matid != NULL) {
+		bake_run_proj(baketex0->_image, baketex1->_image, tflat, env_skew, sobol, scramble, rank, offset_tex, baketex2->_image, 2.0f, ray_off,
+		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 113.0f, use_skew, use_offset, use_flat);
 		bake_composite_masked(layer_matid->texpaint, baketex2->_image);
 	}
-	if ((bake_maps_mask & BAKE_MAP_AO) != 0 && layer_ao != NULL) {
-		bake_run_proj_accum(baketex0->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 6.0f, ray_off, ray_dist,
-		                    g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
+	if ((effective_mask & BAKE_MAP_AO) != 0 && layer_ao != NULL) {
+		bake_run_proj_accum(baketex0->_image, baketex1->_image, tflat, skew_tex, offset_tex, saved_envmap, sobol, scramble, rank, baketex2->_image,
+		                    6.0f, ray_off, ray_dist, g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
 		bake_denoise_group_layer(layer_ao, baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, false);
 	}
-	if ((bake_maps_mask & BAKE_MAP_BENT_NORMAL) != 0 && layer_bent != NULL) {
-		bake_run_proj_accum(baketex0->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 7.0f, ray_off, ray_dist,
-		                    g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
+	if ((effective_mask & BAKE_MAP_BENT_NORMAL) != 0 && layer_bent != NULL) {
+		bake_run_proj_accum(baketex0->_image, baketex1->_image, tflat, skew_tex, offset_tex, saved_envmap, sobol, scramble, rank, baketex2->_image,
+		                    7.0f, ray_off, ray_dist, g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
 		bake_denoise_group_layer(layer_bent, baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, true);
 	}
-	if ((bake_maps_mask & BAKE_MAP_THICKNESS) != 0 && layer_thick != NULL) {
-		bake_run_proj_accum(baketex0->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 8.0f, ray_off, ray_dist,
-		                    g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
+	if ((effective_mask & BAKE_MAP_THICKNESS) != 0 && layer_thick != NULL) {
+		bake_run_proj_accum(baketex0->_image, baketex1->_image, tflat, skew_tex, offset_tex, saved_envmap, sobol, scramble, rank, baketex2->_image,
+		                    8.0f, ray_off, ray_dist, g_context->bake_ao_strength, (f32)g_context->bake_up_axis);
 		bake_denoise_group_layer(layer_thick, baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, false);
 	}
 
 	// 3B. Curvature + Normal last (reuses baketex2 for HP world normals and baketex1 for Curvature / padding ping-pong)
-	if ((bake_maps_mask & (BAKE_MAP_NORMAL | BAKE_MAP_CURVATURE)) != 0) {
-		bake_run_proj(baketex0->_image, baketex1->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 0.0f, ray_off,
-		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f);
+	if ((effective_mask & (BAKE_MAP_NORMAL | BAKE_MAP_CURVATURE)) != 0) {
+		bake_run_proj(baketex0->_image, baketex1->_image, tflat, env_skew, sobol, scramble, rank, offset_tex, baketex2->_image, 0.0f, ray_off,
+		              ray_dist, (f32)gi, 1.0f, 0.0f, 1.25f, 0.0f, use_skew, use_offset, use_flat);
 		gpu_execute_and_wait();
 
-		if ((bake_maps_mask & BAKE_MAP_CURVATURE) != 0 && layer_curv != NULL) {
-			bake_run_proj(baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, baketex1->_image, 3.0f, ray_off,
-			              ray_dist, (f32)gi, 1.0f, 0.0f, 1.0f, 0.0f);
+		if ((effective_mask & BAKE_MAP_CURVATURE) != 0 && layer_curv != NULL) {
+			bake_run_proj(baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, saved_envmap, baketex1->_image,
+			              3.0f, ray_off, ray_dist, (f32)gi, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 			bake_composite_masked(layer_curv->texpaint, baketex1->_image);
 		}
 
-		if ((bake_maps_mask & BAKE_MAP_NORMAL) != 0 && layer_nor != NULL) {
+		if ((effective_mask & BAKE_MAP_NORMAL) != 0 && layer_nor != NULL) {
 			// Pad baketex2 by 2 passes before tangent conversion so UV border texels do not sample (0,0,0)
-			bake_run_proj(baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, baketex1->_image, 5.0f, 0.0f,
-			              1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f);
+			bake_run_proj(baketex0->_image, baketex1->_image, baketex2->_image, saved_envmap, sobol, scramble, rank, saved_envmap, baketex1->_image,
+			              5.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 			gpu_execute_and_wait();
-			bake_run_proj(baketex0->_image, baketex0->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, baketex2->_image, 5.0f, 0.0f,
-			              1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f);
+			bake_run_proj(baketex0->_image, baketex0->_image, baketex1->_image, saved_envmap, sobol, scramble, rank, saved_envmap, baketex2->_image,
+			              5.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f);
 			gpu_execute_and_wait();
 
 			i32              steps       = g_config->undo_steps > 0 ? g_config->undo_steps : 1;
@@ -639,9 +1468,11 @@ static void bake_exec_group(bake_group_t *g, i32 gi, gpu_texture_t *saved_envmap
 				rt_undo->_image = baketex2->_image;
 			}
 
-			g_context->tool      = TOOL_TYPE_BAKE;
-			g_context->bake_type = BAKE_TYPE_NORMAL;
-			g_context->layer     = layer_nor;
+			bake_paint_mode_t saved_pm = bake_paint_mode;
+			bake_paint_mode            = BAKE_PAINT_NORMAL;
+			g_context->tool            = TOOL_TYPE_BAKE;
+			g_context->bake_type       = BAKE_TYPE_NORMAL;
+			g_context->layer           = layer_nor;
 			make_material_parse_paint_material(false);
 
 			string_array_t *nor_add = any_array_create_from_raw(
@@ -671,6 +1502,7 @@ static void bake_exec_group(bake_group_t *g, i32 gi, gpu_texture_t *saved_envmap
 			array_free(nor_add);
 			free(nor_add);
 			free(dst_name);
+			bake_paint_mode = saved_pm;
 			if (temp_undo) {
 				map_delete(render_path_render_targets, undo_key);
 			}
@@ -691,7 +1523,7 @@ static void bake_pad_texture(gpu_texture_t *tex, gpu_texture_t *b0, gpu_texture_
 		return;
 	}
 	for (i32 p = 0; p < passes; ++p) {
-		bake_run_proj(b0, b1, tex, env, sobol, scramble, rank, b2, 5.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.25f, 0.0f);
+		bake_run_proj(b0, b1, tex, env, sobol, scramble, rank, env, b2, 5.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.25f, 0.0f, 0.0f, 0.0f, 0.0f);
 		bake_copy_full(tex, b2);
 	}
 	gpu_execute_and_wait();
@@ -737,21 +1569,31 @@ static void bake_groups_exec_next_frame(void *_) {
 	i32 res_x = config_get_texture_res_x();
 	i32 res_y = config_get_texture_res_y();
 
+	bool quick_only     = bake_pending_quick && (bake_maps_mask & BAKE_MAP_NORMAL) != 0;
+	u32  effective_mask = quick_only ? BAKE_MAP_NORMAL : bake_maps_mask;
+
 	if (full_bake) {
-		if ((bake_maps_mask & BAKE_MAP_NORMAL) == 0) bake_delete_layer_by_name("Baked_Normal");
-		if ((bake_maps_mask & BAKE_MAP_AO) == 0) bake_delete_layer_by_name("Baked_AO");
-		if ((bake_maps_mask & BAKE_MAP_CURVATURE) == 0) bake_delete_layer_by_name("Baked_Curvature");
-		if ((bake_maps_mask & BAKE_MAP_HEIGHT) == 0) bake_delete_layer_by_name("Baked_Height");
-		if ((bake_maps_mask & BAKE_MAP_THICKNESS) == 0) bake_delete_layer_by_name("Baked_Thickness");
-		if ((bake_maps_mask & BAKE_MAP_BENT_NORMAL) == 0) bake_delete_layer_by_name("Baked_BentNormal");
-		if ((bake_maps_mask & BAKE_MAP_OBJECTID) == 0) bake_delete_layer_by_name("Baked_ObjectID");
-		if ((bake_maps_mask & BAKE_MAP_MATERIALID) == 0) bake_delete_layer_by_name("Baked_MaterialID");
-		gpu_execute_and_wait();
+		bake_invalidate_tlas();
+		if (!quick_only) {
+			if ((bake_maps_mask & BAKE_MAP_NORMAL) == 0) bake_delete_layer_by_name("Baked_Normal");
+			if ((bake_maps_mask & BAKE_MAP_AO) == 0) bake_delete_layer_by_name("Baked_AO");
+			if ((bake_maps_mask & BAKE_MAP_CURVATURE) == 0) bake_delete_layer_by_name("Baked_Curvature");
+			if ((bake_maps_mask & BAKE_MAP_HEIGHT) == 0) bake_delete_layer_by_name("Baked_Height");
+			if ((bake_maps_mask & BAKE_MAP_THICKNESS) == 0) bake_delete_layer_by_name("Baked_Thickness");
+			if ((bake_maps_mask & BAKE_MAP_BENT_NORMAL) == 0) bake_delete_layer_by_name("Baked_BentNormal");
+			if ((bake_maps_mask & BAKE_MAP_OBJECTID) == 0) bake_delete_layer_by_name("Baked_ObjectID");
+			if ((bake_maps_mask & BAKE_MAP_MATERIALID) == 0) bake_delete_layer_by_name("Baked_MaterialID");
+			gpu_execute_and_wait();
+		}
 	}
+
+	// Pre-resize control maps before allocating 4K G-buffers so old control textures are freed first
+	bake_groups_get_skew_map();
+	bake_groups_get_offset_map();
 
 	gpu_execute_and_wait();
 	gpu_cleanup();
-	bake_ensure_targets(res_x, res_y);
+	bake_ensure_targets(res_x, res_y, bake_skew_layer != NULL);
 
 	if (!g_context->envmap_loaded) {
 		context_load_envmap();
@@ -779,14 +1621,14 @@ static void bake_groups_exec_next_frame(void *_) {
 	}
 
 	// Option B: one paint layer per baked map
-	slot_layer_t *layer_nor    = (bake_maps_mask & BAKE_MAP_NORMAL) ? bake_get_or_create_layer("Baked_Normal", BAKE_MAP_NORMAL, !full_bake) : NULL;
-	slot_layer_t *layer_ao     = (bake_maps_mask & BAKE_MAP_AO) ? bake_get_or_create_layer("Baked_AO", BAKE_MAP_AO, !full_bake) : NULL;
-	slot_layer_t *layer_curv   = (bake_maps_mask & BAKE_MAP_CURVATURE) ? bake_get_or_create_layer("Baked_Curvature", BAKE_MAP_CURVATURE, !full_bake) : NULL;
-	slot_layer_t *layer_height = (bake_maps_mask & BAKE_MAP_HEIGHT) ? bake_get_or_create_layer("Baked_Height", BAKE_MAP_HEIGHT, !full_bake) : NULL;
-	slot_layer_t *layer_thick  = (bake_maps_mask & BAKE_MAP_THICKNESS) ? bake_get_or_create_layer("Baked_Thickness", BAKE_MAP_THICKNESS, !full_bake) : NULL;
-	slot_layer_t *layer_bent   = (bake_maps_mask & BAKE_MAP_BENT_NORMAL) ? bake_get_or_create_layer("Baked_BentNormal", BAKE_MAP_BENT_NORMAL, !full_bake) : NULL;
-	slot_layer_t *layer_objid  = (bake_maps_mask & BAKE_MAP_OBJECTID) ? bake_get_or_create_layer("Baked_ObjectID", BAKE_MAP_OBJECTID, !full_bake) : NULL;
-	slot_layer_t *layer_matid  = (bake_maps_mask & BAKE_MAP_MATERIALID) ? bake_get_or_create_layer("Baked_MaterialID", BAKE_MAP_MATERIALID, !full_bake) : NULL;
+	slot_layer_t *layer_nor    = (effective_mask & BAKE_MAP_NORMAL) ? bake_get_or_create_layer("Baked_Normal", BAKE_MAP_NORMAL, !full_bake) : NULL;
+	slot_layer_t *layer_ao     = (effective_mask & BAKE_MAP_AO) ? bake_get_or_create_layer("Baked_AO", BAKE_MAP_AO, !full_bake) : NULL;
+	slot_layer_t *layer_curv   = (effective_mask & BAKE_MAP_CURVATURE) ? bake_get_or_create_layer("Baked_Curvature", BAKE_MAP_CURVATURE, !full_bake) : NULL;
+	slot_layer_t *layer_height = (effective_mask & BAKE_MAP_HEIGHT) ? bake_get_or_create_layer("Baked_Height", BAKE_MAP_HEIGHT, !full_bake) : NULL;
+	slot_layer_t *layer_thick  = (effective_mask & BAKE_MAP_THICKNESS) ? bake_get_or_create_layer("Baked_Thickness", BAKE_MAP_THICKNESS, !full_bake) : NULL;
+	slot_layer_t *layer_bent   = (effective_mask & BAKE_MAP_BENT_NORMAL) ? bake_get_or_create_layer("Baked_BentNormal", BAKE_MAP_BENT_NORMAL, !full_bake) : NULL;
+	slot_layer_t *layer_objid  = (effective_mask & BAKE_MAP_OBJECTID) ? bake_get_or_create_layer("Baked_ObjectID", BAKE_MAP_OBJECTID, !full_bake) : NULL;
+	slot_layer_t *layer_matid  = (effective_mask & BAKE_MAP_MATERIALID) ? bake_get_or_create_layer("Baked_MaterialID", BAKE_MAP_MATERIALID, !full_bake) : NULL;
 
 	slot_layer_t *baked_layers[8] = {layer_nor, layer_ao, layer_curv, layer_height, layer_thick, layer_bent, layer_objid, layer_matid};
 	if (full_bake) {
@@ -806,8 +1648,11 @@ static void bake_groups_exec_next_frame(void *_) {
 		if ((full_bake && !g->enabled) || g->lp_uids->length == 0 || g->hp_uids->length == 0) {
 			continue;
 		}
-		bake_exec_group(g, i, saved_envmap, sobol, scramble, rank, layer_nor, layer_ao, layer_curv, layer_height, layer_thick, layer_bent,
-		                layer_objid, layer_matid);
+		bake_exec_group(g, i, effective_mask, saved_envmap, sobol, scramble, rank, layer_nor, layer_ao, layer_curv, layer_height, layer_thick,
+		                layer_bent, layer_objid, layer_matid);
+		if (res_x >= 4096 || res_y >= 4096) {
+			gpu_cleanup();
+		}
 	}
 
 	// Restore scene visibility & context
@@ -826,7 +1671,7 @@ static void bake_groups_exec_next_frame(void *_) {
 	render_target_t *baketex0 = any_map_get(render_path_render_targets, "baketex0");
 	render_target_t *baketex1 = any_map_get(render_path_render_targets, "baketex1");
 	render_target_t *baketex2 = any_map_get(render_path_render_targets, "baketex2");
-	i32              pad_n    = (res_x >= 4096 || res_y >= 4096) ? 12 : 8;
+	i32              pad_n    = quick_only ? 4 : ((res_x >= 4096 || res_y >= 4096) ? 12 : 8);
 	if (baketex0 != NULL && baketex1 != NULL && baketex2 != NULL) {
 		for (i32 i = 0; i < 8; ++i) {
 			if (baked_layers[i] != NULL) {
@@ -845,14 +1690,15 @@ static void bake_groups_exec_next_frame(void *_) {
 	}
 	if (layer_height != NULL && baketex0 != NULL && baketex1 != NULL && baketex2 != NULL) {
 		if (bake_load_rt_shader("raytrace_bake_proj")) {
-			bake_run_proj(baketex0->_image, baketex1->_image, layer_height->texpaint, saved_envmap, sobol, scramble, rank, baketex2->_image, 4.0f, 0.0f,
-			              1.0f, 0.0f, 1.0f, 0.0f, 1.25f, 0.0f);
+			bake_run_proj(baketex0->_image, baketex1->_image, layer_height->texpaint, saved_envmap, sobol, scramble, rank, saved_envmap,
+			              baketex2->_image, 4.0f, 0.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.25f, 0.0f, 0.0f, 0.0f, 0.0f);
 			bake_copy_full(layer_height->texpaint_pack, baketex2->_image);
 		}
 	}
 
-	_gpu_raytrace_as_init();
-	_gpu_raytrace_as_build();
+	if (!(!full_bake && bake_paint_mode != BAKE_PAINT_NORMAL && bake_auto_rebake)) {
+		bake_invalidate_tlas();
+	}
 	bake_release_temp_targets();
 
 	if (saved_layer == NULL || array_index_of(g_project->_->layers, saved_layer) < 0) {
@@ -874,7 +1720,7 @@ static void bake_groups_exec_next_frame(void *_) {
 	console_info(string("Bake Groups: finished %d group(s).", active_count));
 }
 
-void bake_groups_bake_all(void) {
+static void bake_groups_bake_all_ex(bool quick) {
 	bake_groups_validate();
 	if (bake_groups == NULL || bake_groups->length == 0) {
 		console_info("Bake Groups: no groups defined.");
@@ -884,18 +1730,28 @@ void bake_groups_bake_all(void) {
 		return;
 	}
 	bake_pending           = true;
+	bake_pending_quick     = quick;
 	bake_pending_group_idx = -2;
 	sys_notify_on_next_frame(&bake_groups_exec_next_frame, NULL);
 }
 
-void bake_groups_bake_group(i32 index) {
+static void bake_groups_bake_group_ex(i32 index, bool quick) {
 	bake_groups_validate();
 	if (bake_groups == NULL || index < 0 || index >= bake_groups->length || bake_pending) {
 		return;
 	}
 	bake_pending           = true;
+	bake_pending_quick     = quick;
 	bake_pending_group_idx = index;
 	sys_notify_on_next_frame(&bake_groups_exec_next_frame, NULL);
+}
+
+void bake_groups_bake_all(void) {
+	bake_groups_bake_all_ex(false);
+}
+
+void bake_groups_bake_group(i32 index) {
+	bake_groups_bake_group_ex(index, false);
 }
 
 // --- Cached clay mesh preview screenshots with tight AABB centering ---
@@ -1138,4 +1994,562 @@ void bake_groups_warm_mesh_previews(void) {
 			return;
 		}
 	}
+}
+
+// --- Stage 3: Skew & Offset Control Layers, Auto-Rebake & 3D Previews ---
+
+static slot_layer_t *bake_find_valid_parent_layer(void) {
+	if (g_project == NULL || g_project->_ == NULL || g_project->_->layers == NULL) {
+		return NULL;
+	}
+	for (i32 i = 0; i < g_project->_->layers->length; ++i) {
+		slot_layer_t *l = g_project->_->layers->buffer[i];
+		if (slot_layer_is_layer(l)) {
+			return l;
+		}
+	}
+	return g_project->_->layers->length > 0 ? g_project->_->layers->buffer[0] : NULL;
+}
+
+static void bake_resize_control_layer_if_needed(slot_layer_t *l, i32 res_x, i32 res_y) {
+	if (l == NULL || l->texpaint == NULL) {
+		return;
+	}
+	if (l->texpaint->width == res_x && l->texpaint->height == res_y) {
+		return;
+	}
+	render_target_t *rt = any_map_get(render_path_render_targets, string_tmp("texpaint%s", l->ext));
+	if (rt == NULL) {
+		return;
+	}
+	gpu_texture_t *old_tex   = l->texpaint;
+	gpu_texture_t *new_tex   = gpu_create_render_target(res_x, res_y, old_tex->format);
+	gpu_texture_t *saved_cur = _draw_current;
+	bool           in_use    = gpu_in_use;
+	if (in_use) {
+		draw_end();
+	}
+	bake_copy_full(new_tex, old_tex);
+	rt->width   = res_x;
+	rt->height  = res_y;
+	rt->_image  = new_tex;
+	l->texpaint = new_tex;
+	gpu_delete_texture(old_tex);
+	gpu_execute_and_wait();
+	gpu_cleanup();
+	if (in_use) {
+		draw_begin(saved_cur, false, 0);
+	}
+}
+
+static slot_layer_t *bake_ensure_control_layer(bake_paint_mode_t mode) {
+	if (mode != BAKE_PAINT_SKEW && mode != BAKE_PAINT_OFFSET) {
+		return NULL;
+	}
+	slot_layer_t **slot    = mode == BAKE_PAINT_SKEW ? &bake_skew_layer : &bake_offset_layer;
+	i32            id      = mode == BAKE_PAINT_SKEW ? BAKE_SKEW_LAYER_ID : BAKE_OFFSET_LAYER_ID;
+	const char    *ext     = mode == BAKE_PAINT_SKEW ? "-101" : "-102";
+	i32            def_col = mode == BAKE_PAINT_SKEW ? 0xff000000 : 0xff808080;
+	i32            res_x   = config_get_texture_res_x();
+	i32            res_y   = config_get_texture_res_y();
+	slot_layer_t  *parent  = bake_find_valid_parent_layer();
+
+	if (*slot == NULL) {
+		slot_layer_t *l = slot_layer_create((char *)ext, LAYER_SLOT_TYPE_MASK, parent);
+		if (l == NULL) {
+			return NULL;
+		}
+		l->id                    = id;
+		l->name                  = string_copy(mode == BAKE_PAINT_SKEW ? "_bake_skew" : "_bake_offset");
+		gpu_texture_t *saved_cur = _draw_current;
+		bool           in_use    = gpu_in_use;
+		if (in_use) {
+			draw_end();
+		}
+		slot_layer_clear(l, def_col, NULL, 1.0f, 0.0f, 0.0f);
+		if (in_use) {
+			draw_begin(saved_cur, false, 0);
+		}
+		*slot = l;
+	}
+	else {
+		(*slot)->parent = parent;
+		bake_resize_control_layer_if_needed(*slot, res_x, res_y);
+	}
+	return *slot;
+}
+
+static void bake_groups_destroy_control_layers(void) {
+	if (bake_skew_layer != NULL) {
+		slot_layer_unload(bake_skew_layer);
+		free(bake_skew_layer);
+		bake_skew_layer = NULL;
+	}
+	if (bake_offset_layer != NULL) {
+		slot_layer_unload(bake_offset_layer);
+		free(bake_offset_layer);
+		bake_offset_layer = NULL;
+	}
+}
+
+slot_layer_t *bake_groups_get_control_layer(void) {
+	if (bake_paint_mode == BAKE_PAINT_SKEW) {
+		return bake_ensure_control_layer(BAKE_PAINT_SKEW);
+	}
+	if (bake_paint_mode == BAKE_PAINT_OFFSET) {
+		return bake_ensure_control_layer(BAKE_PAINT_OFFSET);
+	}
+	return NULL;
+}
+
+slot_layer_t *bake_groups_layer_from_history_id(i32 id) {
+	if (id == BAKE_SKEW_LAYER_ID) {
+		return bake_ensure_control_layer(BAKE_PAINT_SKEW);
+	}
+	if (id == BAKE_OFFSET_LAYER_ID) {
+		return bake_ensure_control_layer(BAKE_PAINT_OFFSET);
+	}
+	return NULL;
+}
+
+gpu_texture_t *bake_groups_get_skew_map(void) {
+	if (bake_skew_layer != NULL) {
+		bake_resize_control_layer_if_needed(bake_skew_layer, config_get_texture_res_x(), config_get_texture_res_y());
+		return bake_skew_layer->texpaint;
+	}
+	return NULL;
+}
+
+gpu_texture_t *bake_groups_get_offset_map(void) {
+	if (bake_offset_layer != NULL) {
+		bake_resize_control_layer_if_needed(bake_offset_layer, config_get_texture_res_x(), config_get_texture_res_y());
+		return bake_offset_layer->texpaint;
+	}
+	return NULL;
+}
+
+gpu_texture_t *bake_groups_get_active_control_map(void) {
+	if (bake_paint_mode == BAKE_PAINT_SKEW) {
+		return bake_ensure_control_layer(BAKE_PAINT_SKEW)->texpaint;
+	}
+	if (bake_paint_mode == BAKE_PAINT_OFFSET) {
+		return bake_ensure_control_layer(BAKE_PAINT_OFFSET)->texpaint;
+	}
+	return NULL;
+}
+
+void bake_groups_set_paint_mode(bake_paint_mode_t mode) {
+	if (bake_paint_mode == mode) {
+		return;
+	}
+	bake_paint_mode = mode;
+	if (mode == BAKE_PAINT_SKEW) {
+		bake_sync_hp_visibility();
+		bake_ensure_control_layer(BAKE_PAINT_SKEW);
+		bake_paint_value = 1.0f;
+		if (g_context->tool == TOOL_TYPE_BAKE) {
+			context_select_tool(TOOL_TYPE_BRUSH);
+		}
+	}
+	else if (mode == BAKE_PAINT_OFFSET) {
+		bake_sync_hp_visibility();
+		bake_ensure_control_layer(BAKE_PAINT_OFFSET);
+		bake_paint_value = 0.15f;
+		if (g_context->tool == TOOL_TYPE_BAKE) {
+			context_select_tool(TOOL_TYPE_BRUSH);
+		}
+	}
+	else {
+		bake_invalidate_tlas();
+	}
+	make_material_parse_paint_material(false);
+	make_material_parse_mesh_material();
+	g_context->ddirty = 2;
+	if (ui_view2d_show) {
+		ui_view2d_hwnd->redraws = 2;
+	}
+}
+
+void bake_groups_reset_skew(void) {
+	if (bake_skew_layer != NULL) {
+		gpu_texture_t *saved_cur = _draw_current;
+		bool           in_use    = gpu_in_use;
+		if (in_use) {
+			draw_end();
+		}
+		if (bake_paint_mode != BAKE_PAINT_SKEW) {
+			slot_layer_unload(bake_skew_layer);
+			free(bake_skew_layer);
+			bake_skew_layer = NULL;
+			gpu_execute_and_wait();
+			gpu_cleanup();
+		}
+		else {
+			bake_resize_control_layer_if_needed(bake_skew_layer, config_get_texture_res_x(), config_get_texture_res_y());
+			slot_layer_clear(bake_skew_layer, 0xff000000, NULL, 1.0f, 0.0f, 0.0f);
+		}
+		if (in_use) {
+			draw_begin(saved_cur, false, 0);
+		}
+	}
+	g_context->ddirty = 2;
+	if (ui_view2d_show) {
+		ui_view2d_hwnd->redraws = 2;
+	}
+	if (bake_auto_rebake && bake_groups != NULL && bake_groups->length > 0 && !bake_pending) {
+		bake_groups_bake_all_ex(bake_quick_auto_rebake);
+	}
+}
+
+void bake_groups_reset_offset(void) {
+	if (bake_offset_layer != NULL) {
+		gpu_texture_t *saved_cur = _draw_current;
+		bool           in_use    = gpu_in_use;
+		if (in_use) {
+			draw_end();
+		}
+		if (bake_paint_mode != BAKE_PAINT_OFFSET) {
+			slot_layer_unload(bake_offset_layer);
+			free(bake_offset_layer);
+			bake_offset_layer = NULL;
+			gpu_execute_and_wait();
+			gpu_cleanup();
+		}
+		else {
+			bake_resize_control_layer_if_needed(bake_offset_layer, config_get_texture_res_x(), config_get_texture_res_y());
+			slot_layer_clear(bake_offset_layer, 0xff808080, NULL, 1.0f, 0.0f, 0.0f);
+		}
+		if (in_use) {
+			draw_begin(saved_cur, false, 0);
+		}
+	}
+	g_context->ddirty = 2;
+	if (ui_view2d_show) {
+		ui_view2d_hwnd->redraws = 2;
+	}
+	if (bake_auto_rebake && bake_groups != NULL && bake_groups->length > 0 && !bake_pending) {
+		bake_groups_bake_all_ex(bake_quick_auto_rebake);
+	}
+}
+
+static bool bake_stroke_dirty    = false;
+static bool bake_stroke_was_2d   = false;
+static i32  bake_stroke_gi_start = -1;
+static f32  bake_stroke_last_vx  = 0.0f;
+static f32  bake_stroke_last_vy  = 0.0f;
+
+static i32 bake_pick_lp_group_at(f32 vx, f32 vy) {
+	if (bake_groups == NULL || scene_camera == NULL) {
+		return -1;
+	}
+	ray_t *ray = raycast_get_ray(vx, vy, scene_camera);
+	if (ray == NULL) {
+		return -1;
+	}
+	i32 best_gi = -1;
+	f32 min_d   = FLT_MAX;
+	for (i32 gi = 0; gi < bake_groups->length; ++gi) {
+		bake_group_t *g = bake_groups->buffer[gi];
+		if (!g->enabled || g->hp_uids->length == 0) {
+			continue;
+		}
+		for (i32 li = 0; li < g->lp_uids->length; ++li) {
+			mesh_object_t *lp = bake_groups_find_mesh(g->lp_uids->buffer[li]);
+			if (!bake_groups_is_valid_mesh(lp)) {
+				continue;
+			}
+			vertex_array_t *pva = mesh_data_get_vertex_array(lp->data, "pos");
+			if (pva == NULL || lp->data->index_array == NULL || lp->data->index_array->length < 3) {
+				continue;
+			}
+			lp->base->transform->scale_world = lp->data->scale_pos;
+			transform_build_matrix(lp->base->transform);
+			mat4_t      m    = lp->base->transform->world_unpack;
+			const i16  *va0  = pva->values->buffer;
+			const u32  *inda = lp->data->index_array->buffer;
+			i32         ilen = lp->data->index_array->length;
+			for (i32 i = 0; i + 2 < ilen; i += 3) {
+				vec4_t p[3];
+				for (i32 k = 0; k < 3; ++k) {
+					i32 v = (i32)inda[i + k] * 4;
+					p[k]  = vec4_apply_mat4((vec4_t){va0[v] / 32767.0f, va0[v + 1] / 32767.0f, va0[v + 2] / 32767.0f, 1.0f}, m);
+				}
+				vec4_t hit = ray_intersect_triangle(ray, p[0], p[1], p[2], false);
+				if (isnan(hit.x)) {
+					continue;
+				}
+				f32 d = vec4_dist(hit, ray->origin);
+				if (d < min_d) {
+					min_d   = d;
+					best_gi = gi;
+				}
+			}
+		}
+	}
+	free(ray);
+	return best_gi;
+}
+
+static i32 bake_count_ready_groups(i32 *first_idx) {
+	i32 cnt = 0;
+	if (first_idx != NULL) {
+		*first_idx = -1;
+	}
+	if (bake_groups == NULL) {
+		return 0;
+	}
+	for (i32 i = 0; i < bake_groups->length; ++i) {
+		bake_group_t *g = bake_groups->buffer[i];
+		if (g->enabled && g->lp_uids->length > 0 && g->hp_uids->length > 0) {
+			if (cnt == 0 && first_idx != NULL) {
+				*first_idx = i;
+			}
+			cnt++;
+		}
+	}
+	return cnt;
+}
+
+static void bake_groups_stroke_end_next_frame(void *_) {
+	bake_groups_validate();
+	if (bake_groups == NULL || bake_groups->length == 0 || bake_pending) {
+		return;
+	}
+	i32 only_idx    = -1;
+	i32 ready_count = bake_count_ready_groups(&only_idx);
+	if (ready_count == 0) {
+		return;
+	}
+	i32 gi = -1;
+	if (ready_count == 1) {
+		gi = only_idx;
+	}
+	else if (!bake_stroke_was_2d) {
+		i32 gi_end = bake_pick_lp_group_at(bake_stroke_last_vx, bake_stroke_last_vy);
+		if (bake_stroke_gi_start >= 0 && (gi_end < 0 || gi_end == bake_stroke_gi_start)) {
+			gi = bake_stroke_gi_start;
+		}
+		else if (bake_stroke_gi_start < 0 && gi_end >= 0) {
+			gi = gi_end;
+		}
+	}
+	if (gi >= 0) {
+		bake_group_active = gi;
+		bake_groups_bake_group_ex(gi, bake_quick_auto_rebake);
+	}
+	else {
+		bake_groups_bake_all_ex(bake_quick_auto_rebake);
+	}
+}
+
+void bake_groups_mark_stroke_dirty(bool is_2d) {
+	if (!bake_stroke_dirty) {
+		bake_stroke_dirty    = true;
+		bake_stroke_was_2d   = is_2d;
+		bake_stroke_gi_start = is_2d ? -1 : bake_pick_lp_group_at(mouse_view_x(), mouse_view_y());
+	}
+	else if (is_2d) {
+		bake_stroke_was_2d = true;
+	}
+	bake_stroke_last_vx = mouse_view_x();
+	bake_stroke_last_vy = mouse_view_y();
+}
+
+void bake_groups_update(void) {
+	if (bake_stroke_dirty && !(mouse_down("left") || pen_down("tip"))) {
+		bake_stroke_dirty = false;
+		if (bake_auto_rebake && bake_groups != NULL && bake_groups->length > 0 && !bake_pending) {
+			sys_notify_on_next_frame(&bake_groups_stroke_end_next_frame, NULL);
+		}
+	}
+}
+
+static i32 bake_find_group_for_mesh(mesh_object_t *po) {
+	if (po == NULL || bake_groups == NULL) {
+		return -1;
+	}
+	i32 uid = po->base->uid;
+	for (i32 i = 0; i < bake_groups->length; ++i) {
+		bake_group_t *g = bake_groups->buffer[i];
+		if (g->enabled && g->hp_uids->length > 0 && i32_array_index_of(g->lp_uids, uid) >= 0) {
+			return i;
+		}
+	}
+	return -1;
+}
+
+void bake_groups_on_control_map_changed(i32 object_index) {
+	if (!bake_auto_rebake || bake_groups == NULL || bake_groups->length == 0 || bake_pending) {
+		return;
+	}
+	i32 gi = -1;
+	if (g_project != NULL && g_project->_ != NULL && g_project->_->paint_objects != NULL && object_index >= 0 &&
+	    object_index < g_project->_->paint_objects->length) {
+		gi = bake_find_group_for_mesh(g_project->_->paint_objects->buffer[object_index]);
+	}
+	if (gi >= 0) {
+		bake_group_active = gi;
+		bake_groups_bake_group_ex(gi, bake_quick_auto_rebake);
+	}
+	else {
+		bake_groups_bake_all_ex(bake_quick_auto_rebake);
+	}
+}
+
+void bake_groups_draw_3d_previews(void) {
+	if ((!bake_show_cage && !bake_show_skew) || bake_groups == NULL || bake_groups->length == 0 || base_player || g_context->capturing_screenshot) {
+		return;
+	}
+
+	static gpu_pipeline_t *_cage_pipe      = NULL;
+	static i32             _cage_w_loc     = 0;
+	static i32             _cage_n_loc     = 0;
+	static i32             _cage_vp_loc    = 0;
+	static i32             _cage_par_loc   = 0;
+	static i32             _cage_eye_loc   = 0;
+
+	static gpu_pipeline_t *_skew_pipe      = NULL;
+	static i32             _skew_w_loc     = 0;
+	static i32             _skew_n_loc     = 0;
+	static i32             _skew_vp_loc    = 0;
+	static i32             _skew_par_loc   = 0;
+	static i32             _skew_eye_loc   = 0;
+
+	if (_cage_pipe == NULL) {
+		gpu_vertex_structure_t *vs = calloc(1, sizeof(gpu_vertex_structure_t));
+		*vs                        = bake_fixed_gbuffer_vs();
+		_cage_pipe                 = gpu_create_pipeline();
+		_cage_pipe->input_layout   = vs;
+		_cage_pipe->vertex_shader  = sys_get_shader("bake_cage_preview.vert");
+		_cage_pipe->fragment_shader = sys_get_shader("bake_cage_preview.frag");
+		_cage_pipe->depth_write    = false;
+		_cage_pipe->depth_mode     = GPU_COMPARE_MODE_LESS;
+		_cage_pipe->cull_mode      = GPU_CULL_MODE_CLOCKWISE;
+		_cage_pipe->blend_source            = GPU_BLEND_SOURCE_ALPHA;
+		_cage_pipe->blend_destination       = GPU_BLEND_INV_SOURCE_ALPHA;
+		_cage_pipe->alpha_blend_source      = GPU_BLEND_ZERO;
+		_cage_pipe->alpha_blend_destination = GPU_BLEND_ONE;
+		_cage_pipe->color_attachment_count  = 1;
+		_cage_pipe->color_attachment[0]     = GPU_TEXTURE_FORMAT_RGBA64;
+		_cage_pipe->depth_attachment_bits   = 32;
+		gpu_pipeline_compile(_cage_pipe);
+		pipes_offset  = 0;
+		_cage_w_loc   = pipes_get_constant_location("float4x4");
+		_cage_n_loc   = pipes_get_constant_location("float4x4");
+		_cage_vp_loc  = pipes_get_constant_location("float4x4");
+		_cage_par_loc = pipes_get_constant_location("float4");
+		_cage_eye_loc = pipes_get_constant_location("float4");
+	}
+
+	if (_skew_pipe == NULL) {
+		gpu_vertex_structure_t *vs = calloc(1, sizeof(gpu_vertex_structure_t));
+		gpu_vertex_structure_add(vs, "pos", GPU_VERTEX_DATA_F32_4X);
+		gpu_vertex_structure_add(vs, "anor", GPU_VERTEX_DATA_F32_4X);
+		gpu_vertex_structure_add(vs, "fnor", GPU_VERTEX_DATA_F32_4X);
+		gpu_vertex_structure_add(vs, "tex", GPU_VERTEX_DATA_F32_2X);
+		_skew_pipe                 = gpu_create_pipeline();
+		_skew_pipe->input_layout   = vs;
+		_skew_pipe->vertex_shader  = sys_get_shader("bake_skew_preview.vert");
+		_skew_pipe->fragment_shader = sys_get_shader("bake_skew_preview.frag");
+		_skew_pipe->depth_write    = false;
+		_skew_pipe->depth_mode     = GPU_COMPARE_MODE_LESS;
+		_skew_pipe->cull_mode      = GPU_CULL_MODE_NONE;
+		_skew_pipe->blend_source            = GPU_BLEND_SOURCE_ALPHA;
+		_skew_pipe->blend_destination       = GPU_BLEND_INV_SOURCE_ALPHA;
+		_skew_pipe->alpha_blend_source      = GPU_BLEND_ZERO;
+		_skew_pipe->alpha_blend_destination = GPU_BLEND_ONE;
+		_skew_pipe->color_attachment_count  = 1;
+		_skew_pipe->color_attachment[0]     = GPU_TEXTURE_FORMAT_RGBA64;
+		_skew_pipe->depth_attachment_bits   = 32;
+		gpu_pipeline_compile(_skew_pipe);
+		pipes_offset  = 0;
+		_skew_w_loc   = pipes_get_constant_location("float4x4");
+		_skew_n_loc   = pipes_get_constant_location("float4x4");
+		_skew_vp_loc  = pipes_get_constant_location("float4x4");
+		_skew_par_loc = pipes_get_constant_location("float4");
+		_skew_eye_loc = pipes_get_constant_location("float4");
+	}
+
+	render_target_t *eb       = any_map_get(render_path_render_targets, "empty_black");
+	gpu_texture_t   *dummy    = eb != NULL ? eb->_image : NULL;
+	gpu_texture_t   *skew_tex = bake_groups_get_skew_map();
+	gpu_texture_t   *off_tex  = bake_groups_get_offset_map();
+	vec4_t           eye      = mat4_get_loc(scene_camera->base->transform->world);
+	bool             saved_vt = gpu_vertex_textures;
+	gpu_vertex_textures       = true;
+
+	if (bake_show_cage && dummy != NULL) {
+		gpu_set_pipeline(_cage_pipe);
+		gpu_set_texture(0, off_tex != NULL ? off_tex : dummy);
+		for (i32 gi = 0; gi < bake_groups->length; ++gi) {
+			bake_group_t *g = bake_groups->buffer[gi];
+			if (!g->enabled) {
+				continue;
+			}
+			f32 roff = g->use_custom_ray_params ? g->ray_offset : bake_global_ray_offset;
+			for (i32 li = 0; li < g->lp_uids->length; ++li) {
+				mesh_object_t *lp = bake_groups_find_mesh(g->lp_uids->buffer[li]);
+				if (!bake_groups_is_valid_mesh(lp)) {
+					continue;
+				}
+				bake_mesh_geo_t *geo = bake_get_mesh_geo(lp, true, false, 1.0f);
+				if (geo == NULL || geo->cage_vb == NULL || geo->flat_ib == NULL) {
+					continue;
+				}
+				lp->base->transform->scale_world = lp->data->scale_pos;
+				transform_build_matrix(lp->base->transform);
+				mat4_t nmat = mat4_transpose(mat4_inv(lp->base->transform->world));
+
+				gpu_set_mat4(_cage_w_loc, lp->base->transform->world_unpack);
+				gpu_set_mat4(_cage_n_loc, nmat);
+				gpu_set_mat4(_cage_vp_loc, scene_camera->vp);
+				gpu_set_float4(_cage_par_loc, roff, off_tex != NULL ? 1.0f : 0.0f, bake_cage_opacity, 0.0f);
+				gpu_set_float4(_cage_eye_loc, eye.x, eye.y, eye.z, 1.0f);
+				gpu_set_vertex_buffer(geo->cage_vb);
+				gpu_set_index_buffer(geo->flat_ib);
+				gpu_draw();
+			}
+		}
+	}
+
+	if (bake_show_skew && dummy != NULL) {
+		gpu_set_pipeline(_skew_pipe);
+		gpu_set_texture(0, skew_tex != NULL ? skew_tex : dummy);
+		gpu_set_texture(1, off_tex != NULL ? off_tex : dummy);
+		f32 dist         = math_max(camera_distance(), 0.05f);
+		f32 nwidth       = dist * 0.00048f;
+		f32 scene_diag   = bake_compute_scene_lp_diag();
+		f32 desired_cell = fmaxf(scene_diag * 0.0026f, 0.001f);
+		for (i32 gi = 0; gi < bake_groups->length; ++gi) {
+			bake_group_t *g = bake_groups->buffer[gi];
+			if (!g->enabled) {
+				continue;
+			}
+			f32 roff = g->use_custom_ray_params ? g->ray_offset : bake_global_ray_offset;
+			for (i32 li = 0; li < g->lp_uids->length; ++li) {
+				mesh_object_t *lp = bake_groups_find_mesh(g->lp_uids->buffer[li]);
+				if (!bake_groups_is_valid_mesh(lp)) {
+					continue;
+				}
+				bake_mesh_geo_t *geo = bake_get_mesh_geo(lp, false, true, desired_cell);
+				if (geo == NULL || geo->skew_needles_vb == NULL || geo->skew_needles_ib == NULL || geo->skew_needles_ib->count == 0) {
+					continue;
+				}
+				lp->base->transform->scale_world = lp->data->scale_pos;
+				transform_build_matrix(lp->base->transform);
+				mat4_t nmat = mat4_transpose(mat4_inv(lp->base->transform->world));
+
+				gpu_set_mat4(_skew_w_loc, lp->base->transform->world_unpack);
+				gpu_set_mat4(_skew_n_loc, nmat);
+				gpu_set_mat4(_skew_vp_loc, scene_camera->vp);
+				gpu_set_float4(_skew_par_loc, roff, skew_tex != NULL ? 1.0f : 0.0f, off_tex != NULL ? 1.0f : 0.0f, nwidth);
+				gpu_set_float4(_skew_eye_loc, eye.x, eye.y, eye.z, bake_skew_preview_scale);
+				gpu_set_vertex_buffer(geo->skew_needles_vb);
+				gpu_set_index_buffer(geo->skew_needles_ib);
+				gpu_draw();
+			}
+		}
+	}
+
+	gpu_vertex_textures = saved_vt;
 }

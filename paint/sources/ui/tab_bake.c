@@ -129,7 +129,11 @@ void tab_bake_draw(i32 *htab) {
 			tab_bake_map_check(BAKE_MAP_OBJECTID, tr("Object ID"));
 			tab_bake_map_check(BAKE_MAP_MATERIALID, tr("Material ID"));
 
-			ui_slider(&bake_global_ray_offset, "Ray Offset", 0.001f, 0.5f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+			f32 prev_global_off = bake_global_ray_offset;
+			ui_slider(&bake_global_ray_offset, "Ray Offset", 0.001f, 0.15f, true, 1000.0f, true, UI_ALIGN_RIGHT, true);
+			if (bake_global_ray_offset != prev_global_off && (bake_show_cage || bake_show_skew)) {
+				g_context->ddirty = 2;
+			}
 			ui_slider(&bake_global_ray_distance, "Ray Distance", 0.01f, 10.0f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
 
 			if (ui_button("Bake All Groups", UI_ALIGN_CENTER, "")) {
@@ -144,10 +148,82 @@ void tab_bake_draw(i32 *htab) {
 			ui_radio(&mode, BAKE_PAINT_NORMAL, "Normal Paint", "");
 			ui_radio(&mode, BAKE_PAINT_SKEW, "Paint Skew", "");
 			ui_radio(&mode, BAKE_PAINT_OFFSET, "Paint Offset", "");
-			bake_paint_mode = (bake_paint_mode_t)mode;
+			if (mode != (i32)bake_paint_mode) {
+				bake_groups_set_paint_mode((bake_paint_mode_t)mode);
+			}
+
+			if (bake_paint_mode != BAKE_PAINT_NORMAL) {
+				ui_slider(&bake_paint_value, "Brush Value", 0.0f, 1.0f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+				if (bake_paint_mode == BAKE_PAINT_SKEW) {
+					ui_row2();
+					if (ui_button("0.0 (Smooth)", UI_ALIGN_CENTER, "")) {
+						bake_paint_value = 0.0f;
+					}
+					if (ui_button("1.0 (Flat)", UI_ALIGN_CENTER, "")) {
+						bake_paint_value = 1.0f;
+					}
+				}
+				else {
+					ui_row3();
+					if (ui_button("0.0 (Tight)", UI_ALIGN_CENTER, "")) {
+						bake_paint_value = 0.0f;
+					}
+					if (ui_button("0.5 (Default)", UI_ALIGN_CENTER, "")) {
+						bake_paint_value = 0.5f;
+					}
+					if (ui_button("1.0 (Expand)", UI_ALIGN_CENTER, "")) {
+						bake_paint_value = 1.0f;
+					}
+				}
+			}
+
+			ui_row2();
+			if (ui_button("Reset Skew", UI_ALIGN_CENTER, "")) {
+				bake_groups_reset_skew();
+			}
+			if (ui_button("Reset Offset", UI_ALIGN_CENTER, "")) {
+				bake_groups_reset_offset();
+			}
 
 			ui_check(&bake_auto_rebake, "Auto-Rebake on Stroke End", "");
+			if (bake_auto_rebake) {
+				ui_check(&bake_quick_auto_rebake, "Quick Auto-Rebake (Normal)", "");
+			}
+
+			bool prev_overlay = bake_show_overlay;
 			ui_check(&bake_show_overlay, "Show Map Overlay", "");
+			if (bake_show_overlay != prev_overlay) {
+				make_material_parse_mesh_material();
+				g_context->ddirty = 2;
+			}
+
+			ui_row2();
+			bool prev_cage = bake_show_cage;
+			ui_check(&bake_show_cage, "Show Cage", "");
+			if (bake_show_cage != prev_cage) {
+				g_context->ddirty = 2;
+			}
+			bool prev_skew = bake_show_skew;
+			ui_check(&bake_show_skew, "Show Skew", "");
+			if (bake_show_skew != prev_skew) {
+				g_context->ddirty = 2;
+			}
+
+			if (bake_show_cage) {
+				f32 prev_op = bake_cage_opacity;
+				ui_slider(&bake_cage_opacity, "Cage Opacity", 0.05f, 0.90f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+				if (bake_cage_opacity != prev_op) {
+					g_context->ddirty = 2;
+				}
+			}
+
+			if (bake_show_skew) {
+				f32 prev_sk_len = bake_skew_preview_scale;
+				ui_slider(&bake_skew_preview_scale, "Skew Ray Length", 0.05f, 1.50f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+				if (bake_skew_preview_scale != prev_sk_len) {
+					g_context->ddirty = 2;
+				}
+			}
 		}
 
 		ui_separator(4, false);
@@ -186,7 +262,11 @@ void tab_bake_draw(i32 *htab) {
 				tab_bake_draw_mesh_list(g, g->hp_uids, true);
 				ui_check(&g->use_custom_ray_params, "Custom Ray Params", "");
 				if (g->use_custom_ray_params) {
-					ui_slider(&g->ray_offset, "Ray Offset", 0.001f, 0.5f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+					f32 prev_off = g->ray_offset;
+					ui_slider(&g->ray_offset, "Ray Offset", 0.001f, 0.15f, true, 1000.0f, true, UI_ALIGN_RIGHT, true);
+					if (g->ray_offset != prev_off && (bake_show_cage || bake_show_skew)) {
+						g_context->ddirty = 2;
+					}
 					ui_slider(&g->ray_distance, "Ray Distance", 0.01f, 10.0f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
 				}
 				ui_separator(4, true);
