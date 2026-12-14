@@ -300,6 +300,7 @@ bool                   ui_dock_is_dragging();
 bool                   ui_dock_is_empty();
 void                   ui_dock_redraw(i32 area);
 bool                   ui_dock_tab_open(i32 id);
+bool                   ui_dock_tab_active(i32 id);
 void                   ui_dock_show_view(i32 id, bool show);
 void                   ui_dock_view_tabs(i32 id);
 i32                    ui_dock_view3d_w();

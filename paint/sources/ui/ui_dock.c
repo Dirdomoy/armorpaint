@@ -714,6 +714,14 @@ bool ui_dock_tab_open(i32 id) {
 	return dock_tab_open(id);
 }
 
+bool ui_dock_tab_active(i32 id) {
+	if (!dock_tab_open(id)) {
+		return false;
+	}
+	dock_node_t *l = dock_find_leaf(ui_dock_root, id);
+	return l != NULL && dock_leaf_active_tab(l) == id;
+}
+
 // Open the tab and bring it to front
 void ui_base_show_tab(i32 id) {
 	tab_draw_t  *tab = ui_base_get_tab(id);

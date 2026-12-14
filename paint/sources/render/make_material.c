@@ -337,7 +337,15 @@ void make_material_parse_paint_material(bool bake_previews) {
 	material_t *sdata          = calloc(1, sizeof(material_t));
 	sdata->name                = "Material";
 	sdata->canvas              = g_context->material->canvas;
+	slot_layer_t *saved_layer  = g_context->layer;
+	if (bake_groups_paint_redirect_active()) {
+		slot_layer_t *ctrl = bake_groups_get_control_layer();
+		if (ctrl != NULL) {
+			g_context->layer = ctrl;
+		}
+	}
 	node_shader_context_t *con = make_paint_run(sdata);
+	g_context->layer           = saved_layer;
 	shader_context_load(con->data);
 	make_material_set_paint_scon(con->data);
 	node_shader_context_free(con);

@@ -139,6 +139,50 @@ void tab_bake_draw(i32 *htab) {
 			if (ui_button("Bake All Groups", UI_ALIGN_CENTER, "")) {
 				bake_groups_bake_all();
 			}
+			if (ui_button("Sync LP Normals to UVs", UI_ALIGN_CENTER, "")) {
+				bake_groups_sync_lp_normals_to_uvs();
+			}
+			if (g_ui->is_hovered) {
+				ui_tooltip("Soften hard edges inside UV islands on LP meshes (keeps hard splits at UV seams) and rebake");
+			}
+
+			if (bake_output_dir[0] == '\0') {
+				if (ui_button("Output: Auto (.arm / Mesh Folder)", UI_ALIGN_CENTER, "")) {
+					bake_groups_pick_output_dir();
+				}
+				if (g_ui->is_hovered) {
+					ui_tooltip("Choose custom folder for baked PNG maps (default: next to .arm or mesh file)");
+				}
+			}
+			else {
+				ui_row((f32_array_t *)f32_array_create_from_raw_tmp((f32[]){0.82f, 0.18f}, 2));
+				char *base = bake_output_dir;
+				i32   sep  = string_last_index_of(bake_output_dir, PATH_SEP);
+				if (sep >= 0 && bake_output_dir[sep + 1] != '\0') {
+					base = bake_output_dir + sep + 1;
+				}
+				if (ui_button(string_tmp("Out: %s", base), UI_ALIGN_LEFT, "")) {
+					bake_groups_pick_output_dir();
+				}
+				if (g_ui->is_hovered) {
+					ui_tooltip(bake_output_dir);
+				}
+				if (ui_button("X", UI_ALIGN_CENTER, "")) {
+					bake_groups_clear_output_dir();
+				}
+				if (g_ui->is_hovered) {
+					ui_tooltip("Reset to automatic output folder");
+				}
+			}
+
+			bool keep_nor = bake_keep_normal_layer;
+			ui_check(&keep_nor, "Keep Normal Preview", "");
+			if (keep_nor != bake_keep_normal_layer) {
+				bake_groups_set_keep_normal_layer(keep_nor);
+			}
+			if (g_ui->is_hovered) {
+				ui_tooltip("Keep previewing Baked_Normal on the mesh outside the Bake tab (uses BC7 texture, 0 MB extra VRAM)");
+			}
 		}
 
 		static bool paint_open = true;
@@ -223,6 +267,11 @@ void tab_bake_draw(i32 *htab) {
 				if (bake_skew_preview_scale != prev_sk_len) {
 					g_context->ddirty = 2;
 				}
+				f32 prev_sk_op = bake_skew_opacity;
+				ui_slider(&bake_skew_opacity, "Skew Ray Opacity", 0.05f, 1.00f, true, 100.0f, true, UI_ALIGN_RIGHT, true);
+				if (bake_skew_opacity != prev_sk_op) {
+					g_context->ddirty = 2;
+				}
 			}
 		}
 
@@ -243,11 +292,10 @@ void tab_bake_draw(i32 *htab) {
 			if (ui_button(g->expanded ? "v" : ">", UI_ALIGN_CENTER, "")) {
 				g->expanded = !g->expanded;
 			}
-			char *name_buf = string_copy(g->name);
-			char *new_name = ui_text_input(&name_buf, "", UI_ALIGN_LEFT, true, false);
-			if (ui_item_changed() && new_name != NULL && !string_equals(new_name, g->name)) {
-				free(g->name);
-				g->name = string_copy(new_name);
+			char *old_name = g->name;
+			ui_text_input(&g->name, "", UI_ALIGN_LEFT, true, false);
+			if (g->name != old_name) {
+				free(old_name);
 			}
 			if (ui_button(tr("Bake"), UI_ALIGN_CENTER, "")) {
 				bake_group_active = i;

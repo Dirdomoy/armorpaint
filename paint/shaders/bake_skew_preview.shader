@@ -5,6 +5,7 @@ cbuffer constants {
 	float4x4 VP;
 	float4 params; // x: ray_offset, y: use_skew_map, z: use_offset_map, w: needle_width
 	float4 eye;    // xyz: camera world position, w: skew_preview_scale
+	float4 extra;  // x: skew_opacity
 };
 
 sampler sampler_linear;
@@ -76,7 +77,8 @@ vert_out vert(vert_in input) {
 	float3 green = float3(0.20, 0.92, 0.36);
 	float3 red   = float3(1.0, 0.16, 0.24);
 	float3 col   = lerp(green, red, sk);
-	float  a     = (1.0 - t) * 0.68 + 0.12;
+	float  base_a = (1.0 - t) * 0.82 + 0.18;
+	float  a      = clamp(base_a * constants.extra.x, 0.0, 1.0);
 
 	output.pos = constants.VP * float4(p, 1.0);
 	output.col = float4(col, a);

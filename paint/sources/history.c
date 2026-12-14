@@ -604,14 +604,14 @@ void history_undo() {
 			slot_material_delete(g_context->material);
 		}
 		else { // Paint operation
-			history_undo_i    = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
-			slot_layer_t *lay = history_undo_slot(history_undo_i);
+			history_undo_i          = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
 			slot_layer_t *bake_ctrl = bake_groups_layer_from_history_id(step->layer);
 			if (bake_ctrl != NULL) {
-				slot_layer_swap(bake_ctrl, lay);
-				bake_groups_on_control_map_changed(step->object);
+				bake_groups_ctrl_undo_swap(bake_ctrl, history_undo_i);
+				bake_groups_on_control_map_changed(history_undo_i, step->object);
 			}
 			else {
+				slot_layer_t *lay = history_undo_slot(history_undo_i);
 				context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
 				context_set_layer(g_project->_->layers->buffer[step->layer]);
 				slot_layer_swap(g_context->layer, lay);
@@ -663,6 +663,13 @@ slot_layer_t *history_undo_slot(i32 i) {
 static i32 history_pending_undo_slots = 0; // Undo layers written for the next pushed step
 
 void history_copy_to_undo(i32 from_id, i32 to_id, bool is_mask) {
+	slot_layer_t *bake_ctrl = bake_groups_layer_from_history_id(from_id);
+	if (bake_ctrl != NULL) {
+		bake_groups_ctrl_undo_push(bake_ctrl, to_id);
+		history_undo_i = (history_undo_i + 1) % g_config->undo_steps;
+		history_pending_undo_slots++;
+		return;
+	}
 	char *to_id_s   = i32_to_string(to_id);
 	char *from_id_s = i32_to_string(from_id);
 	if (history_undo_layers != NULL && to_id < history_undo_layers->length) {
@@ -894,13 +901,13 @@ void history_redo() {
 			ui_nodes_hwnd->redraws = 2;
 		}
 		else { // Paint operation
-			slot_layer_t *lay       = history_undo_slot(history_undo_i);
 			slot_layer_t *bake_ctrl = bake_groups_layer_from_history_id(step->layer);
 			if (bake_ctrl != NULL) {
-				slot_layer_swap(bake_ctrl, lay);
-				bake_groups_on_control_map_changed(step->object);
+				bake_groups_ctrl_undo_swap(bake_ctrl, history_undo_i);
+				bake_groups_on_control_map_changed(history_undo_i, step->object);
 			}
 			else {
+				slot_layer_t *lay = history_undo_slot(history_undo_i);
 				context_select_paint_object(g_project->_->paint_objects->buffer[step->object]);
 				context_set_layer(g_project->_->layers->buffer[step->layer]);
 				slot_layer_swap(g_context->layer, lay);

@@ -643,8 +643,7 @@ node_shader_context_t *make_paint_run_context(material_t *data, char *context_id
 		node_shader_write_frag(kong, "height = 0.0;");
 	}
 
-	bool bake_ctrl_paint = bake_paint_mode != BAKE_PAINT_NORMAL && g_context->tool != TOOL_TYPE_BAKE && g_context->tool != TOOL_TYPE_PICKER &&
-	                       g_context->tool != TOOL_TYPE_MATERIAL && g_context->tool != TOOL_TYPE_CURSOR && g_context->tool != TOOL_TYPE_COLORID;
+	bool bake_ctrl_paint = !is_atlas && bake_groups_paint_redirect_active();
 
 	if (bake_ctrl_paint && g_context->tool != TOOL_TYPE_BLUR && g_context->tool != TOOL_TYPE_CLONE) {
 		node_shader_write_frag(kong, "opacity = constants.brush_opacity;");

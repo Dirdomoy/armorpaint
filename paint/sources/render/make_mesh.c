@@ -187,6 +187,7 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 	else {
 		node_shader_add_function(kong, str_octahedron_wrap);
 		node_shader_add_function(kong, str_cotangent_frame);
+		bool bake_view = bake_groups_is_bake_view_active();
 		if (layer_pass > 0) {
 			node_shader_add_texture(kong, "gbuffer0", NULL);
 			node_shader_add_texture(kong, "gbuffer1", NULL);
@@ -207,8 +208,8 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 			node_shader_write_frag(kong, "float height = gbuffer2_sample.a;");
 		}
 		else {
-			node_shader_write_frag(kong, "float3 basecol = float3(0.0, 0.0, 0.0);");
-			node_shader_write_frag(kong, "float roughness = 0.0;");
+			node_shader_write_frag(kong, bake_view ? "float3 basecol = float3(0.75, 0.75, 0.75);" : "float3 basecol = float3(0.0, 0.0, 0.0);");
+			node_shader_write_frag(kong, bake_view ? "float roughness = 0.4;" : "float roughness = 0.0;");
 			node_shader_write_frag(kong, "float metallic = 0.0;");
 			node_shader_write_frag(kong, "float occlusion = 1.0;");
 			node_shader_write_frag(kong, "float opacity = 1.0;");
@@ -255,7 +256,7 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 		slot_layer_t_array_t *layers           = any_array_create_from_raw((void *[]){}, 0);
 		i32                   start_count      = texture_count;
 		bool                  is_material_tool = g_context->tool == TOOL_TYPE_MATERIAL;
-		for (i32 i = 0; i < g_project->_->layers->length; ++i) {
+		for (i32 i = 0; !bake_view && i < g_project->_->layers->length; ++i) {
 			slot_layer_t *l = g_project->_->layers->buffer[i];
 			if (is_material_tool && l != g_context->layer) {
 				continue;
@@ -381,7 +382,8 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 				}
 			}
 
-			if (l->paint_nor || make_material_emis_used) {
+			bool layer_paint_nor = l->paint_nor && !(bake_groups_has_live_normal_preview() && bake_groups_layer_uses_baked_normal(l));
+			if (layer_paint_nor || make_material_emis_used) {
 				node_shader_add_texture(kong, string_tmp("texpaint_nor%s", i32_to_string(l->id)), NULL);
 				node_shader_write_frag(kong, string_tmp("texpaint_nor_sample = sample_lod(texpaint_nor%s, sampler_linear, %s, 0.0);", i32_to_string(l->id),
 				                                        tex_coord));
@@ -396,7 +398,7 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 					node_shader_write_frag(kong, "}");
 				}
 
-				if (l->paint_nor) {
+				if (layer_paint_nor) {
 					if (l->paint_nor_blend) {
 						// Whiteout blend
 						node_shader_write_frag(kong, "{");
@@ -522,6 +524,16 @@ node_shader_context_t *make_mesh_run(material_t *data, i32 layer_pass) {
 			node_shader_write_frag(kong, string_tmp("float wireframe = sample_lod(texuvmap, sampler_linear, %s, 0.0).a;", tex_coord_layer));
 			node_shader_write_frag(kong, "basecol = basecol * (1.0 - wireframe * 0.25);");
 			node_shader_write_frag(kong, "roughness = max(roughness, wireframe);");
+		}
+
+		if (last_pass && bake_groups_has_normal_preview()) {
+			node_shader_add_texture(kong, "texbake_nor", "_texbake_nor");
+			node_shader_write_frag(kong, string_tmp("float4 bake_nor_s = sample_lod(texbake_nor, sampler_linear, %s, 0.0);", tex_coord_layer));
+			node_shader_write_frag(kong, "if (bake_nor_s.a > 0.5) {");
+			node_shader_write_frag(kong, "float3 bn1 = ntex * float3(2.0, 2.0, 2.0) - float3(1.0, 1.0, 1.0);");
+			node_shader_write_frag(kong, "float3 bn2 = bake_nor_s.rgb * float3(2.0, 2.0, 2.0) - float3(1.0, 1.0, 1.0);");
+			node_shader_write_frag(kong, "ntex = normalize(float3(bn1.xy + bn2.xy, bn1.z * bn2.z)) * float3(0.5, 0.5, 0.5) + float3(0.5, 0.5, 0.5);");
+			node_shader_write_frag(kong, "}");
 		}
 
 		if (make_material_height_used) {

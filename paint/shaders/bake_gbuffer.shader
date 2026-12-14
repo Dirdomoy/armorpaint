@@ -2,6 +2,7 @@
 cbuffer constants {
 	float4x4 W;
 	float4x4 N;
+	float4   tile_uv;
 };
 
 struct vert_in {
@@ -23,7 +24,8 @@ vert_out vert(vert_in input) {
 	float3 nloc   = float3(input.nor.xy, input.pos.w);
 	float4 wn     = constants.N * float4(nloc, 0.0);
 	output.wnor   = normalize(wn.xyz);
-	float2 tpos   = float2(input.tex.x * 2.0 - 1.0, (1.0 - input.tex.y) * 2.0 - 1.0);
+	float2 luv    = input.tex * constants.tile_uv.xy + constants.tile_uv.zw;
+	float2 tpos   = float2(luv.x * 2.0 - 1.0, (1.0 - luv.y) * 2.0 - 1.0);
 	output.pos    = float4(tpos, 0.0, 1.0);
 	return output;
 }

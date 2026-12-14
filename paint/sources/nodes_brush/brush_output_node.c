@@ -131,8 +131,8 @@ void brush_output_node_run() {
 	bool picking_object = g_context->tool == TOOL_TYPE_CURSOR;
 
 	// Do not paint over fill layer
-	if (!picking_object && g_context->layer->fill_material != NULL && g_context->tool != TOOL_TYPE_PICKER && g_context->tool != TOOL_TYPE_MATERIAL &&
-	    g_context->tool != TOOL_TYPE_COLORID) {
+	if (!picking_object && bake_paint_mode == BAKE_PAINT_NORMAL && g_context->layer->fill_material != NULL && g_context->tool != TOOL_TYPE_PICKER &&
+	    g_context->tool != TOOL_TYPE_MATERIAL && g_context->tool != TOOL_TYPE_COLORID) {
 		return;
 	}
 
@@ -163,12 +163,12 @@ void brush_output_node_run() {
 	}
 
 	// Path layer - add path points only
-	if (!picking_object && slot_layer_is_path(g_context->layer) && !started) {
+	if (!picking_object && bake_paint_mode == BAKE_PAINT_NORMAL && slot_layer_is_path(g_context->layer) && !started) {
 		return;
 	}
 
 	// Path layer - dragging existing path point
-	if (!picking_object && slot_layer_is_path(g_context->layer) && ops_layer_is_path_point_dragging()) {
+	if (!picking_object && bake_paint_mode == BAKE_PAINT_NORMAL && slot_layer_is_path(g_context->layer) && ops_layer_is_path_point_dragging()) {
 		return;
 	}
 

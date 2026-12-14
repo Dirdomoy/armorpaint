@@ -441,7 +441,7 @@ void ui_view2d_update(void *_) {
 			ui_view2d_layer_touched = false;
 		}
 
-		bool sculpt_layer = g_context->layer->texpaint_sculpt != NULL;
+		bool sculpt_layer = bake_paint_mode == BAKE_PAINT_NORMAL && g_context->layer->texpaint_sculpt != NULL;
 
 		bool over_toolbar = !base_view3d_show && mouse_x < ui_view2d_wx + ui_toolbar_x() + ui_toolbar_w(false);
 		if (ui_view2d_type == VIEW_2D_TYPE_LAYER && g_context->tool == TOOL_TYPE_CURSOR && mouse_started("left") && !over_toolbar &&

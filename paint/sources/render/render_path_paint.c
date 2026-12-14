@@ -1039,8 +1039,9 @@ void render_path_paint_commands_cursor() {
 		return;
 	}
 
-	bool fill_layer  = g_context->layer->fill_material != NULL;
-	bool group_layer = slot_layer_is_group(g_context->layer);
+	bool redirect    = bake_groups_paint_redirect_active();
+	bool fill_layer  = !redirect && g_context->layer->fill_material != NULL;
+	bool group_layer = !redirect && slot_layer_is_group(g_context->layer);
 	if (!base_ui_enabled || base_is_dragging || fill_layer || group_layer) {
 		return;
 	}
@@ -1112,18 +1113,12 @@ bool render_path_paint_paint_enabled() {
 	return !fill_layer && !group_layer && !g_context->foreground_event && !self_in_material;
 }
 
-static bool bake_paint_redirect_active(void) {
-	return bake_paint_mode != BAKE_PAINT_NORMAL && !g_context->material_preview && !g_context->decal_preview && g_context->tool != TOOL_TYPE_BAKE &&
-	       g_context->tool != TOOL_TYPE_PICKER && g_context->tool != TOOL_TYPE_MATERIAL && g_context->tool != TOOL_TYPE_CURSOR &&
-	       g_context->tool != TOOL_TYPE_COLORID;
-}
-
 void render_path_paint_begin() {
 	if (render_path_paint_live_layer_drawn > 0) {
 		render_path_paint_live_layer_drawn--;
 	}
 
-	bool          redirect    = bake_paint_redirect_active();
+	bool          redirect    = bake_groups_paint_redirect_active();
 	slot_layer_t *saved_layer = g_context->layer;
 	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
 	if (ctrl_layer != NULL) {
@@ -1173,7 +1168,7 @@ void render_path_paint_end() {
 	g_context->last_paint_vec_x = g_context->paint_vec.x;
 	g_context->last_paint_vec_y = g_context->paint_vec.y;
 
-	bool          redirect    = bake_paint_redirect_active();
+	bool          redirect    = bake_groups_paint_redirect_active();
 	slot_layer_t *saved_layer = g_context->layer;
 	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
 	if (ctrl_layer != NULL) {
@@ -1272,7 +1267,7 @@ void render_path_paint_clear_blend() {
 }
 
 void render_path_paint_draw() {
-	bool          redirect    = bake_paint_redirect_active();
+	bool          redirect    = bake_groups_paint_redirect_active();
 	slot_layer_t *saved_layer = g_context->layer;
 	slot_layer_t *ctrl_layer  = redirect ? bake_groups_get_control_layer() : NULL;
 	if (ctrl_layer != NULL) {

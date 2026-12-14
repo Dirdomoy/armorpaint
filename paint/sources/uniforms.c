@@ -396,15 +396,26 @@ static gpu_texture_t *uniforms_layer_tex(gpu_texture_t *t) {
 }
 
 gpu_texture_t *uniforms_ext_tex_link(object_t *object, shader_data_t *mat, char *link) {
+	bool is_bake_ctrl = g_context->layer != NULL && (g_context->layer->id == BAKE_SKEW_LAYER_ID || g_context->layer->id == BAKE_OFFSET_LAYER_ID);
 	if (string_equals(link, "_texpaint_undo")) {
+		if (is_bake_ctrl) {
+			gpu_texture_t *t = bake_groups_get_ctrl_undo_tex();
+			return t != NULL ? t : _uniforms_ext_get_target("empty_black");
+		}
 		i32 i = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
 		return _uniforms_ext_get_target(string_tmp("texpaint_undo%d", i));
 	}
 	else if (string_equals(link, "_texpaint_nor_undo")) {
+		if (is_bake_ctrl) {
+			return _uniforms_ext_get_target("empty_black");
+		}
 		i32 i = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
 		return _uniforms_ext_get_target(string_tmp("texpaint_nor_undo%d", i));
 	}
 	else if (string_equals(link, "_texpaint_pack_undo")) {
+		if (is_bake_ctrl) {
+			return _uniforms_ext_get_target("empty_black");
+		}
 		i32 i = history_undo_i - 1 < 0 ? g_config->undo_steps - 1 : history_undo_i - 1;
 		return _uniforms_ext_get_target(string_tmp("texpaint_pack_undo%d", i));
 	}
@@ -443,6 +454,10 @@ gpu_texture_t *uniforms_ext_tex_link(object_t *object, shader_data_t *mat, char 
 	}
 	else if (string_equals(link, "_texbake_overlay")) {
 		gpu_texture_t *t = bake_groups_get_active_control_map();
+		return t != NULL ? t : ((render_target_t *)any_map_get(render_path_render_targets, "empty_black"))->_image;
+	}
+	else if (string_equals(link, "_texbake_nor")) {
+		gpu_texture_t *t = bake_groups_get_normal_preview_tex();
 		return t != NULL ? t : ((render_target_t *)any_map_get(render_path_render_targets, "empty_black"))->_image;
 	}
 	else if (string_equals(link, "_texcolorid")) {

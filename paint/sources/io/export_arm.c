@@ -266,6 +266,7 @@ buffer_t *export_arm_encode_project(char *path) {
 	// Path is where the project is imported from, asset paths are relative to it
 
 	export_arm_progress(0.0);
+	bake_groups_before_project_save();
 	tab_timeline_prepare_save();
 	tab_scripts_strip_trailing_whitespace();
 
