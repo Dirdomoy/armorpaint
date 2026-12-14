@@ -2267,25 +2267,6 @@ void gpu_texture_init_from_bytes(gpu_texture_t *texture, void *data, uint32_t wi
 	    .allocationSize = mem_reqs.size,
 	};
 	vk_alloc_memory_fallback(&mem_alloc, mem_reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &texture->impl.mem);
-	if (false) {
-		gpu_execute_and_wait();
-		gpu_cleanup_internal();
-		gpu_cleanup();
-#ifdef WITH_MIPMAPS
-		if (mip_data != NULL) {
-			free(mip_data);
-			mip_data = NULL;
-			data     = NULL;
-		}
-#endif
-#ifdef WITH_BC7
-		if (data != NULL && data != original_data) {
-			free(data);
-		}
-#endif
-		gpu_texture_init_from_bytes(texture, original_data, width, height, format, compress);
-		return;
-	}
 
 	vkBindImageMemory(device, texture->impl.image, texture->impl.mem, 0);
 
@@ -2946,12 +2927,11 @@ static bool compute_make_storage(gpu_texture_t *texture) {
 	VkMemoryRequirements reqs;
 	vkGetImageMemoryRequirements(device, image, &reqs);
 	VkMemoryAllocateInfo alloc_info = {
-	    .sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-	    .allocationSize  = reqs.size,
-	    .memoryTypeIndex = memory_type_from_properties(reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT),
+	    .sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+	    .allocationSize = reqs.size,
 	};
 	VkDeviceMemory mem;
-	if (vkAllocateMemory(device, &alloc_info, NULL, &mem) != VK_SUCCESS) {
+	if (vk_alloc_memory_fallback(&alloc_info, reqs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &mem) != VK_SUCCESS) {
 		vkDestroyImage(device, image, NULL);
 		return false;
 	}
